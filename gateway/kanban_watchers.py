@@ -33,11 +33,15 @@ logger = logging.getLogger("gateway.run")
 # but only on its own cadence. This breaker bounds the loop *inline*: each
 # dead-pid reclaim blocks the task for an exponentially growing backoff
 # (5m, 10m, 20m, ...) and hard-blocks it after `RECLAIM_BLOCK_AFTER` strikes.
-# Once a worker runs and the task leaves `blocked` the strike count is dropped,
-# so a legitimately-recovered task starts clean.
+# Once a worker runs the task to completion the strike count is dropped, so a
+# legitimately-recovered task starts clean. A card that merely *left* `blocked`
+# (backoff elapsed, human unblock, triage round-trip) has not recovered yet:
+# the release path keeps the count, otherwise the next dead worker re-enters at
+# `strike 1` and the ladder below can never escalate.
 RECLAIM_BACKOFF_BASE_S = 300          # 5 minutes
 RECLAIM_BACKOFF_MAX_S = 3600          # 1 hour ceiling
 RECLAIM_BLOCK_AFTER = 3               # dead-pid reclaims before a hard block
+RECLAIM_TERMINAL_STATUSES = frozenset({"done", "archived"})
 
 
 def _reclaim_backoff_path() -> Path:
@@ -168,7 +172,12 @@ def _strike_dead_pid_workers(kb, boards, *, pid_alive=None, now_fn=None,
                         reason=(f"reclaim backoff until {int(until)} "
                                 f"(dead worker pid, strike {strikes})"),
                     )
-                    ledger[tid] = {"count": strikes, "until": until,
+                    # `{**entry}` keeps the `released` stamp across a
+                    # re-strike: the recurrence guard in kanban_db.block_task
+                    # routes a repeat same-cause block to `triage`, and the
+                    # release loop must still recognise the card as being in
+                    # the breaker's ladder when it comes back to `running`.
+                    ledger[tid] = {**entry, "count": strikes, "until": until,
                                    "board": slug}
                 acted.append(tid)
                 dirty = True
@@ -184,6 +193,94 @@ def _strike_dead_pid_workers(kb, boards, *, pid_alive=None, now_fn=None,
         _save_reclaim_backoff(ledger)
     return acted
 
+
+def _release_expired_reclaim_backoffs(kb, *, now_fn=None) -> list[str]:
+    """Release cards whose reclaim backoff has elapsed, KEEPING their strikes.
+
+    Extracted from the dispatcher tick closure so the unblock/drop ordering is
+    testable against real SQLite rows: the inline version unblocked the card and
+    dropped its strike count in the same iteration, which is invisible to a
+    ``_FakeKb`` double. That drop made the escalation ladder unreachable in
+    production — the re-spawned worker died, the next tick saw an empty entry,
+    and every cycle re-entered the strike pass at ``strike 1``.
+
+    Semantics (matching the header comment):
+
+    * ``blocked`` + ``until`` elapsed → ``unblock_task`` and **keep** the
+      count. ``until`` is cleared and ``released`` is stamped so each strike
+      releases exactly once.
+    * ``released`` (the breaker has handed the card back to the work pool) →
+      keep the count until the card reaches a terminal status. A card that is
+      merely ``ready``/``running``/``triage`` has not recovered, so it must not
+      restart the ladder — the ``triage`` detour matters in particular: the
+      recurrence guard in ``kanban_db.block_task`` routes a second same-cause
+      block to ``triage``, and the card comes back to ``running`` from there.
+    * out of ``blocked`` with no ``released`` stamp (a human unblocked it, a
+      parent re-gated it) → drop: the card was never in the breaker's ladder.
+    * the task row is gone, or the entry is malformed, or the board is
+      unreachable → drop.
+
+    Returns the ids it released. Fail-open per card: a board that raises is
+    skipped, never fatal to the tick.
+    """
+    ledger = _load_reclaim_backoff()
+    if not ledger:
+        return []
+    now = (now_fn or time.time)()
+    acted: list[str] = []
+    dirty = False
+    for tid, entry in list(ledger.items()):
+        if not isinstance(entry, dict):
+            ledger.pop(tid, None)
+            dirty = True
+            continue
+        board = entry.get("board")
+        conn = None
+        try:
+            conn = kb.connect(board=board) if board else None
+            if conn is None:
+                ledger.pop(tid, None)
+                dirty = True
+                continue
+            row = conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (tid,)
+            ).fetchone()
+            status = str(row[0]) if row else None
+            if status is None or status in RECLAIM_TERMINAL_STATUSES:
+                # Gone, or a real run carried it all the way out: start clean.
+                ledger.pop(tid, None)
+                dirty = True
+            elif status == "blocked":
+                # `until` must be present: an entry without one belongs to a
+                # *worker* block (the breaker's own block always stamps it),
+                # and that block is not ours to clear.
+                if "until" in entry and float(entry.get("until") or 0) <= now:
+                    kb.unblock_task(conn, tid)
+                    after = conn.execute(
+                        "SELECT status FROM tasks WHERE id = ?", (tid,)
+                    ).fetchone()
+                    if after is not None and str(after[0]) == "blocked":
+                        # Release did not take — keep the entry intact and try
+                        # again next tick rather than strand the card.
+                        continue
+                    entry.pop("until", None)
+                    entry["released"] = now
+                    acted.append(tid)
+                    dirty = True
+            elif entry.get("released") is None:
+                ledger.pop(tid, None)
+                dirty = True
+        except Exception:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    if dirty:
+        _save_reclaim_backoff(ledger)
+    return acted
 
 
 def _resolve_auto_decompose_settings(
@@ -1776,42 +1873,13 @@ class GatewayKanbanWatchersMixin:
                                 _rc.close()
                             except Exception:
                                 pass
-            # Release cards whose reclaim backoff has elapsed; forget strike
-            # counts for cards that recovered (left `blocked` some other way).
-            _bf = _load_reclaim_backoff()
-            if _bf:
-                _now = time.time()
-                for _tid, _entry in list(_bf.items()):
-                    if not isinstance(_entry, dict):
-                        _bf.pop(_tid, None)
-                        continue
-                    _board = _entry.get("board")
-                    _conn = None
-                    try:
-                        _conn = _kb.connect(board=_board) if _board else None
-                        if _conn is None:
-                            _bf.pop(_tid, None)
-                            continue
-                        _row = _conn.execute(
-                            "SELECT status FROM tasks WHERE id = ?", (_tid,)
-                        ).fetchone()
-                        _st = str(_row[0]) if _row else None
-                        if _st is None:
-                            _bf.pop(_tid, None)
-                        elif float(_entry.get("until", 0)) <= _now:
-                            _kb.unblock_task(_conn, _tid)
-                            _bf.pop(_tid, None)
-                        elif _st != "blocked":
-                            _bf.pop(_tid, None)
-                    except Exception:
-                        continue
-                    finally:
-                        if _conn is not None:
-                            try:
-                                _conn.close()
-                            except Exception:
-                                pass
-                _save_reclaim_backoff(_bf)
+            # Release cards whose reclaim backoff has elapsed. The strike
+            # count must survive the release (see
+            # `_release_expired_reclaim_backoffs` and the header comment):
+            # dropping it here restarted every cycle at `strike 1`, so the
+            # backoff never escalated and `RECLAIM_BLOCK_AFTER` was
+            # unreachable — the "needs human" hard block was dead code.
+            _release_expired_reclaim_backoffs(_kb)
             out: list[tuple[str, "Optional[object]"]] = []
             for b in boards:
                 # Re-count the fleet's in-flight workers from the DB before each

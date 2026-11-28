@@ -28,6 +28,7 @@ These tests pin:
 from __future__ import annotations
 
 import ast
+import json
 import sqlite3
 from pathlib import Path
 
@@ -37,6 +38,7 @@ import gateway.kanban_watchers as kw
 from gateway.kanban_watchers import (
     RECLAIM_BACKOFF_BASE_S,
     RECLAIM_BLOCK_AFTER,
+    _release_expired_reclaim_backoffs,
     _strike_dead_pid_workers,
 )
 
@@ -280,3 +282,177 @@ def test_cap_gate_detector_actually_detects_the_gate():
         "        _strike_dead_pid_workers(_kb, boards)\n"
     )
     assert _cap_gated_call_lines(sample, "_strike_dead_pid_workers") == [3]
+
+
+# --- release branch: real SQLite + the real kanban_db ------------------------
+#
+# The release branch used to live inline in the dispatcher tick closure, where
+# no test could reach it: it unblocked an expired backoff and dropped the strike
+# count on the *same* tick, so every cycle re-entered the strike pass at
+# `strike 1`. The backoff never escalated (flat 5m retry for ever) and
+# `RECLAIM_BLOCK_AFTER` was unreachable. These tests drive the real SQLite rows
+# the tick sees — a fake ``kb`` double cannot catch an unblock/pop ordering
+# regression.
+
+DEAD_PID = 999_999_991        # > pid_max: never alive, even by accident
+
+
+@pytest.fixture()
+def board_db(tmp_path, monkeypatch):
+    """A real kanban DB in an isolated home, yielding ``(kb, conn)``."""
+    home = tmp_path / "hermes-home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    # HERMES_KANBAN_DB outranks every other rule in kanban_db.kanban_db_path(),
+    # and worker sessions export it pointing at the LIVE board; without this
+    # delenv the test would drive the fleet's real cards.
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    from hermes_cli import kanban_db as kb
+    kb.init_db()
+    return kb, kb.connect(board="default")
+
+
+def _make_crashy_running(kb, conn, task_id, now):
+    """Re-dispatch simulation: running, claimed, worker_pid already dead."""
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET status='ready', claim_lock=NULL,"
+            " claim_expires=NULL, worker_pid=NULL, current_run_id=NULL"
+            " WHERE id=?", (task_id,))
+    assert kb.claim_task(conn, task_id) is not None, "claim_task failed"
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET worker_pid=?, started_at=? WHERE id=?",
+            (DEAD_PID, now - 3600, task_id))
+
+
+def _last_block_reason(conn, task_id):
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind IN"
+        " ('blocked','block_loop_detected') ORDER BY id DESC LIMIT 1",
+        (task_id,)).fetchone()
+    assert row is not None, "no block event recorded"
+    return json.loads(row[0])["reason"]
+
+
+def _new_scratch_task(kb, conn, title="crashy"):
+    task = kb.create_task(conn, title=title, assignee="worker-admin")
+    return getattr(task, "id", task)
+
+
+def test_release_keeps_the_strike_count_so_the_ladder_escalates(ledger, board_db):
+    kb, conn = board_db
+    task_id = _new_scratch_task(kb, conn)
+    t0 = 1_800_000_000
+
+    # Cycle 1: a dead worker is struck → blocked for one backoff window.
+    _make_crashy_running(kb, conn, task_id, t0)
+    assert _strike_dead_pid_workers(kb, BOARD, now_fn=lambda: t0,
+                                    grace_seconds=0) == [task_id]
+    assert "dead worker pid, strike 1" in _last_block_reason(conn, task_id)
+    assert kw._load_reclaim_backoff()[task_id]["count"] == 1
+
+    # The window elapses → the tick releases the card ...
+    release_at = t0 + RECLAIM_BACKOFF_BASE_S
+    assert _release_expired_reclaim_backoffs(
+        kb, now_fn=lambda: release_at) == [task_id]
+    assert _status(conn, task_id) != "blocked"
+
+    # ... and KEEPS the strike count. Dropping it here is the defect: the next
+    # dead worker enters at `strike 1` again, for ever.
+    entry = kw._load_reclaim_backoff()[task_id]
+    assert entry["count"] == 1, (
+        "the release dropped the strike count: the ladder can never escalate")
+    assert entry["released"] == release_at
+    # Releasing is idempotent: nothing left to unblock, count still intact.
+    assert _release_expired_reclaim_backoffs(
+        kb, now_fn=lambda: release_at + 1) == []
+    assert kw._load_reclaim_backoff()[task_id]["count"] == 1
+
+    # Cycle 2: the re-spawned worker dies too → strike 2, doubled backoff.
+    _make_crashy_running(kb, conn, task_id, release_at)
+    assert _strike_dead_pid_workers(kb, BOARD, now_fn=lambda: release_at,
+                                    grace_seconds=0) == [task_id]
+    entry = kw._load_reclaim_backoff()[task_id]
+    assert entry["count"] == 2
+    assert entry["until"] == release_at + 2 * RECLAIM_BACKOFF_BASE_S
+    assert "dead worker pid, strike 2" in _last_block_reason(conn, task_id)
+
+
+def test_the_ladder_reaches_the_hard_block(ledger, board_db):
+    """Three consecutive dead workers must escalate: 5m → 10m → hard block.
+
+    Note the mid-ladder detour: ``kanban_db.block_task`` routes a second
+    same-cause block to ``triage`` (its own recurrence guard), so cycle 2 does
+    not land in ``blocked``. The card is re-readied from there by the
+    specifier/urgency machinery — simulated below — and the breaker must still
+    recognise it as being on the ladder, or the hard block stays unreachable.
+    """
+    kb, conn = board_db
+    task_id = _new_scratch_task(kb, conn, title="crashy-forever")
+    now = 1_800_000_000
+    seen: list[str] = []
+
+    for cycle in range(1, RECLAIM_BLOCK_AFTER + 1):
+        _make_crashy_running(kb, conn, task_id, now)
+        assert _strike_dead_pid_workers(kb, BOARD, now_fn=lambda t=now: t,
+                                        grace_seconds=0) == [task_id]
+        entry = kw._load_reclaim_backoff().get(task_id)
+        reason = _last_block_reason(conn, task_id)
+        seen.append(reason)
+
+        if cycle < RECLAIM_BLOCK_AFTER:
+            assert entry["count"] == cycle, f"cycle {cycle} lost the count"
+            assert f"dead worker pid, strike {cycle}" in reason
+            now = entry["until"]
+            if _status(conn, task_id) == "blocked":
+                assert _release_expired_reclaim_backoffs(
+                    kb, now_fn=lambda t=now: t) == [task_id]
+                assert _status(conn, task_id) != "blocked"
+            else:
+                # The recurrence guard sent the repeat block to `triage`:
+                # nothing to release, and the detour must not cost the card
+                # its place on the ladder.
+                assert _status(conn, task_id) == "triage"
+                assert _release_expired_reclaim_backoffs(
+                    kb, now_fn=lambda t=now: t) == []
+            assert kw._load_reclaim_backoff()[task_id]["count"] == cycle
+        else:
+            # Hard block: entry dropped, human owns the card.
+            assert entry is None
+    assert seen == [
+        "reclaim backoff until 1800000300 (dead worker pid, strike 1)",
+        "reclaim backoff until 1800000900 (dead worker pid, strike 2)",
+        f"reclaim loop: worker died {RECLAIM_BLOCK_AFTER}x "
+        "(dispatcher guard) — auto-blocked; needs human",
+    ]
+
+
+
+def test_a_card_the_breaker_never_blocked_starts_clean(ledger, board_db):
+    """A human unblock is not a recovery — but it is also not our ladder:
+    an entry the breaker never released is dropped, so a legitimate
+    intervention (unblock, dependency re-gate) starts from strike 1."""
+    kb, conn = board_db
+    task_id = _new_scratch_task(kb, conn)
+    t0 = 1_800_000_000
+    _make_crashy_running(kb, conn, task_id, t0)
+    assert _strike_dead_pid_workers(kb, BOARD, now_fn=lambda: t0,
+                                    grace_seconds=0) == [task_id]
+
+    assert kb.unblock_task(conn, task_id) is True       # human, before expiry
+    assert _release_expired_reclaim_backoffs(
+        kb, now_fn=lambda: t0) == []
+    assert task_id not in kw._load_reclaim_backoff()
+
+
+def test_tick_releases_through_the_helper_and_keeps_the_count():
+    src = Path(kw.__file__).read_text()
+    assert "_release_expired_reclaim_backoffs(_kb)" in src, (
+        "dispatcher tick no longer releases expired reclaim backoffs")
+    # Only the strike pass (hard block) may drop an entry now; the inline
+    # release-and-pop pair is what flattened the ladder.
+    assert "_bf.pop(_tid, None)" not in src
+    assert "_kb.unblock_task(_conn, _tid)" not in src
+
