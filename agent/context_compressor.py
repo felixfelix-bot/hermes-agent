@@ -33,6 +33,12 @@ from agent.auxiliary_client import (
 )
 from agent.context_engine import ContextEngine, sanitize_memory_context
 from agent.error_classifier import FailoverReason, classify_api_error
+from agent.marginal_cost import (
+    MarginalCostInputs,
+    MarginalCostTuning,
+    RoutePrices,
+    decide_marginal_compaction,
+)
 from agent.model_metadata import (
     MINIMUM_CONTEXT_LENGTH,
     get_model_context_length,
@@ -2533,6 +2539,7 @@ class ContextCompressor(ContextEngine):
         proactive_prune_min_reclaim_tokens: int = 4096,
         min_tail_user_messages: int = 1,
         ineffective_strike_limit: int = 2,
+        marginal_cost: Any = None,
     ):
         self.model = model
         self.base_url = base_url
@@ -2591,6 +2598,19 @@ class ContextCompressor(ContextEngine):
         # one until the prompt has regrown the tokens just reclaimed.
         self._proactive_prune_rearm_tokens: int = 0
         self.min_tail_user_messages = min_tail_user_messages
+        # Per-call marginal-cost preflight (config: ``compression.marginal_cost``).
+        # The tuning is parsed once here; the policy is consulted only from
+        # ``should_compress_preflight()``, which stays inherited from
+        # ``ContextEngine`` (-> False) unless the operator opts in.  That keeps
+        # the default sub-threshold path byte-identical.
+        self._marginal_cost_tuning = (
+            marginal_cost
+            if isinstance(marginal_cost, MarginalCostTuning)
+            else MarginalCostTuning.from_config(marginal_cost)
+        )
+        self._marginal_cost_cache_hit_ratio = 0.0
+        self._marginal_cost_call_count = 0
+        self._marginal_cost_last_pass_call = None
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
         self.quiet_mode = quiet_mode
         # Anti-thrash strike ceiling before automatic compaction is blocked.
@@ -2677,7 +2697,9 @@ class ContextCompressor(ContextEngine):
         self.last_rough_tokens_when_real_prompt_fit = 0
         self._pending_request_rough_tokens = 0
         self.awaiting_real_usage_after_compression = False
-
+        self._marginal_cost_cache_hit_ratio = 0.0
+        self._marginal_cost_call_count = 0
+        self._marginal_cost_last_pass_call = None
         self.summary_model = summary_model_override or ""
         self._session_db: Any = None
         self._session_id: str = ""
@@ -2753,14 +2775,143 @@ class ContextCompressor(ContextEngine):
         self._last_compression_telemetry: Optional[Dict[str, Any]] = None
         self._active_compression_telemetry: Optional[Dict[str, Any]] = None
         self._compression_telemetry_seed: Optional[Dict[str, Any]] = None
+        self._marginal_cost_cache_hit_ratio: float = 0.0
+        self._marginal_cost_call_count: int = 0
+        self._marginal_cost_last_pass_call: Optional[int] = None
+        self._marginal_cost_prices_resolved: bool = False
+        self._marginal_cost_prices: Optional[RoutePrices] = None
+
+    def _resolve_route_prices(self) -> Optional[RoutePrices]:
+        """Resolve this session's route prices (cached; never raises).
+
+        ``get_pricing_entry`` may hit a provider ``/models`` endpoint for custom
+        base URLs, so resolution is attempted on a daemon thread under a short
+        budget — the preflight path must not add network latency to a turn.
+        A failed resolution caches ``None`` (=> the decision reports
+        ``no-pricing`` => no compaction) rather than retrying every turn.
+        """
+        if self._marginal_cost_prices_resolved:
+            return self._marginal_cost_prices
+        self._marginal_cost_prices_resolved = True
+        self._marginal_cost_prices = None
+        try:
+            entry = _load_pricing_entry_with_budget(
+                self.model,
+                provider=self.provider,
+                base_url=self.base_url,
+                api_key=self.api_key,
+            )
+            self._marginal_cost_prices = RoutePrices.from_entry(entry)
+        except Exception as exc:
+            logger.debug("marginal-cost route pricing unavailable: %s", exc)
+        return self._marginal_cost_prices
+
+    def should_compress_preflight(self, messages: List[Dict[str, Any]]) -> bool:
+        """Price this call and ask whether compacting now pays for itself.
+
+        Opt-in (``compression.marginal_cost.enabled``).  When disabled, the
+        method is not consulted at all — ``ContextEngine``'s inherited
+        ``-> False`` stands, so the default sub-threshold path is byte-identical.
+
+        This exists for the wide region *below* the token threshold, where a
+        six-figure prompt can be re-sent turn after turn and nothing ever
+        overflows.  The decision is priced from the token threshold the
+        compressor has already resolved (so the caller's rough estimate and the
+        threshold can never drift apart), the last real cache-hit reading, and
+        the route's published prices.
+
+        Never raises: an error in the money math must not break an
+        otherwise-healthy turn, so a failure reads as a plain ``False``.
+        """
+        if not self._marginal_cost_enabled:
+            return False
+        tuning = self._marginal_cost_tuning
+        try:
+            window = int(self.context_length or 0)
+            threshold = int(self.threshold_tokens or 0)
+            if window <= 0 or threshold <= 0:
+                return False
+            keep_tokens = int(self.last_real_prompt_tokens or 0)
+            if keep_tokens <= 0:
+                # No provider reading yet: price the whole threshold rather
+                # than guessing a fill level below it.
+                keep_tokens = threshold
+            # A compaction lands the prompt at the post-compaction target
+            # (threshold x target_ratio); that is what survives, so it is what
+            # the compact side re-sends.
+            retained = int(threshold * self.summary_target_ratio)
+            reclaimable = max(0, keep_tokens - retained)
+            if reclaimable < int(tuning.min_reclaim_tokens):
+                return False
+            last_pass = self._marginal_cost_last_pass_call
+            # A session that has never paid for a pass is eligible; one that
+            # has must wait for the interval floor to elapse.
+            calls_since = (
+                max(0, self._marginal_cost_call_count - last_pass)
+                if last_pass is not None
+                else int(tuning.min_interval_calls)
+            )
+            inputs = MarginalCostInputs(
+                prompt_tokens=keep_tokens,
+                reclaimable_tokens=reclaimable,
+                retained_tokens=retained,
+                cache_hit_ratio=self._marginal_cost_cache_hit_ratio,
+                window_tokens=window,
+                summary_output_tokens=int(tuning.summary_output_tokens),
+                min_net_saving_usd=tuning.min_net_saving_usd,
+                min_reclaim_tokens=int(tuning.min_reclaim_tokens),
+                min_interval_calls=int(tuning.min_interval_calls),
+                calls_since_last_pass=calls_since,
+                expected_future_calls=int(tuning.expected_future_calls),
+                pressure_floor_ratio=float(tuning.pressure_floor_ratio),
+            )
+            decision = decide_marginal_compaction(self._resolve_route_prices(), inputs)
+            if decision.compact:
+                # Arm the interval gate.  If the host then skips the pass
+                # (lock, cooldown, anti-thrash) the counter merely over-waits by
+                # one interval — safe, because the next call is priced again.
+                self._marginal_cost_last_pass_call = self._marginal_cost_call_count
+            if not self.quiet_mode:
+                logger.info(
+                    "Marginal-cost preflight: %s (keep=%s compact=%s net=%s "
+                    "prompt=%s reclaimable=%s cache_hit=%.2f)",
+                    decision.reason,
+                    decision.keep_cost_usd,
+                    decision.compact_cost_usd,
+                    decision.net_saving_usd,
+                    f"{keep_tokens:,}",
+                    f"{reclaimable:,}",
+                    decision.cache_hit_ratio,
+                )
+            return bool(decision.compact)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("marginal-cost preflight failed: %s", exc)
+            return False
 
     def update_from_response(self, usage: Dict[str, Any]):
         """Update tracked token usage from API response."""
+        self._marginal_cost_call_count += 1
         self.last_prompt_tokens = usage.get("prompt_tokens", 0)
         self.last_completion_tokens = usage.get("completion_tokens", 0)
         self.last_total_tokens = usage.get("total_tokens", self.last_prompt_tokens + self.last_completion_tokens)
         if self.last_prompt_tokens > 0:
             self.last_real_prompt_tokens = self.last_prompt_tokens
+            # Cache-hit ratio for the marginal-cost preflight: the share of the
+            # prompt the provider served from cache.  Only a real reading > 0
+            # updates it, so a provider that never reports cache buckets reads
+            # as cache-cold (0.0) — the conservative direction for compaction
+            # pricing, never the aggressive one.
+            _cache_read = usage.get("cache_read_tokens") or 0
+            try:
+                _cache_read = int(_cache_read)
+            except (TypeError, ValueError):
+                _cache_read = 0
+            if _cache_read > 0:
+                self._marginal_cost_cache_hit_ratio = min(
+                    1.0, _cache_read / float(self.last_prompt_tokens)
+                )
+            else:
+                self._marginal_cost_cache_hit_ratio = 0.0
             if self.last_prompt_tokens < self.threshold_tokens:
                 if self.awaiting_real_usage_after_compression and self.last_compression_rough_tokens > 0:
                     self.last_rough_tokens_when_real_prompt_fit = self.last_compression_rough_tokens
