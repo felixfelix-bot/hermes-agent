@@ -184,3 +184,36 @@ def test_real_socket_publish_never_hangs_on_silent_relay():
     assert res.success is False
     assert "timeout" in (res.error or "")
     assert elapsed < 15, f"send() hung for {elapsed:.1f}s on a silent relay"
+
+
+def test_concurrent_publishes_all_get_their_own_ack():
+    """Card item 4: the gateway runs many concurrent tasks.
+
+    The original hypothesis was asyncio starvation/stale-websocket under load,
+    i.e. publishes silently lost when the loop is busy. Awaiting the OK makes
+    that hypothesis irrelevant: each send correlates on its OWN event id, so a
+    concurrent burst either gets a per-event acknowledgement or fails loudly.
+    This drives 12 concurrent sends over one socket and asserts every one is
+    acknowledged against the event the relay actually stored.
+    """
+
+    async def scenario():
+        async with FakeRelay(accept=True) as relay:
+            a = make_adapter(relay.url, ok_timeout=10.0)
+            assert await a.connect() is True
+            await asyncio.sleep(0.2)
+            results = await asyncio.wait_for(
+                asyncio.gather(*[a.send(GROUP, f"concurrent {i}") for i in range(12)]),
+                timeout=45)
+            await a.disconnect()
+            return results, relay
+
+    results, relay = asyncio.run(scenario())
+    assert all(r.success for r in results), [r.error for r in results if not r.success]
+    ids = [r.message_id for r in results]
+    assert len(set(ids)) == 12, "event ids were reused across concurrent sends"
+    # every acknowledged id is an id the relay really stored
+    assert set(ids) == {e["id"] for e in relay.published}
+    assert {e["content"] for e in relay.published} == {f"concurrent {i}" for i in range(12)}
+    # no cross-talk: each stored event carries the group tag
+    assert all(e["tags"] == [["h", GROUP]] for e in relay.published)
