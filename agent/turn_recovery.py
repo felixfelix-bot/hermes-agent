@@ -1462,9 +1462,13 @@ _MALFORMED_ARG_DETAIL = "Malformed tool-call arguments (invalid JSON)"
 def malformed_tool_call_args(response: Any) -> bool:
     """True when a response carries a tool call whose assembled arguments were unrepairable
     because of *framing* (a complete JSON value plus trailing bytes), not length cut-off.
-    A response the provider itself marked ``length`` is left to the truncation path."""
+    A response the provider itself marked ``length`` (truncation path) or ``content_filter``
+    (deterministic refusal) is left to that path."""
     for choice in getattr(response, "choices", None) or ():
-        if getattr(choice, "finish_reason", None) == "length":
+        # A provider-signalled terminal reason outranks the defect class: ``length`` is the
+        # truncation path's, and ``content_filter`` is a deterministic refusal whose handling
+        # (one fallback try, else return the refusal) must not be turned into a retry loop.
+        if getattr(choice, "finish_reason", None) in {"length", "content_filter"}:
             continue
         for tc in getattr(getattr(choice, "message", None), "tool_calls", None) or ():
             if getattr(getattr(tc, "function", None), "arguments_defect", None) == "malformed":

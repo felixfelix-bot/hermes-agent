@@ -282,9 +282,6 @@ def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
     return "{}"
 
 
-_MALFORMED_ARG_DETAIL = "Malformed tool-call arguments (invalid JSON)"
-
-
 def tool_args_defect(raw_args: str) -> str:
     """Classify an unrepairable ``tool_call.arguments`` payload: ``"malformed"`` when a
     complete JSON value is followed by more bytes (concurrent calls concatenated into one

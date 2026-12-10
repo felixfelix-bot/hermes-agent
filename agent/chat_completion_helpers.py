@@ -3198,9 +3198,11 @@ class _StreamingCall(StreamingWaitMonitor):
         if finish_reason is None and not content_parts and not reasoning_parts and not refusal_parts and not tool_calls_acc:
             raise EmptyStreamError(
                 "Provider returned an empty stream with no finish_reason (possible upstream error or malformed SSE response).")
-        if has_invalid_tool_args and finish_reason is None:
+        if has_invalid_tool_args and finish_reason is None and not _malformed:
             # Partial args WITH finish_reason="length" is a real output cap; with NONE the
             # upstream dropped mid tool-call, and stamping "length" burns 3 useless retries.
+            # Malformed framing is excluded: the stub is the only entry to the boosted-cap
+            # truncation ladder, and a bigger cap cannot fix two calls in one slot.
             _dropped_names = [(tool_calls_acc[idx]["function"]["name"] or "?") for idx in sorted(tool_calls_acc)]
             logger.warning(
                 "Stream ended with no finish_reason while a tool call's arguments were still incomplete "
