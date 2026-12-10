@@ -42,7 +42,7 @@ from agent.message_content import flatten_message_text
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, stamp_message_timestamp
 from agent.message_sanitization import (
     _sanitize_surrogates, _repair_tool_call_arguments, normalize_finish_reason as _normalize_finish_reason,
-    sanitize_outbound_kwargs, strip_images_for_rejecting_model,
+    sanitize_outbound_kwargs, strip_images_for_rejecting_model, tool_args_defect,
 )
 from agent.reasoning_summaries import append_streamed_reasoning_detail, separate_glued_reasoning_blocks
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
@@ -3151,12 +3151,15 @@ class _StreamingCall(StreamingWaitMonitor):
 
     @staticmethod
     def _assemble_tool_calls(tool_calls_acc, finish_reason):
-        """Materialize accumulated tool calls; flag truncated/unrepairable args."""
+        """Materialize accumulated tool calls; flag unrepairable args and tag WHY they are
+        unrepairable — ``malformed`` (complete JSON value plus more bytes in one slot) is
+        not evidence of an output-token cap and must not borrow the truncation recovery."""
         mock_tool_calls = []
-        has_truncated_tool_args = False
+        has_invalid_tool_args = False
         for idx in sorted(tool_calls_acc):
             tc = tool_calls_acc[idx]
             arguments = tc["function"]["arguments"]
+            defect = None
             if arguments and arguments.strip():
                 try:
                     json.loads(arguments)
@@ -3166,15 +3169,18 @@ class _StreamingCall(StreamingWaitMonitor):
                     if repaired != "{}":
                         arguments = repaired
                     else:
-                        has_truncated_tool_args = True
+                        has_invalid_tool_args = True
+                        defect = tool_args_defect(arguments)
             elif finish_reason is None:
                 # Name arrived, zero arg bytes, no finish_reason: unflagged this
                 # becomes a "stop" turn executing "{}" with no retry.
-                has_truncated_tool_args = True
+                has_invalid_tool_args = True
+                defect = "incomplete"
             mock_tool_calls.append(SimpleNamespace(
                 id=tc["id"], type=tc["type"], extra_content=tc.get("extra_content"),
-                function=SimpleNamespace(name=tc["function"]["name"], arguments=arguments)))
-        return mock_tool_calls or None, has_truncated_tool_args
+                function=SimpleNamespace(name=tc["function"]["name"], arguments=arguments,
+                                         arguments_defect=defect)))
+        return mock_tool_calls or None, has_invalid_tool_args
 
     def _finish_chat_stream(self, stream, role, content_parts, reasoning_parts, tool_calls_acc, finish_reason,
         model_name, usage_obj, *, flush_pending, response_id=None, upstream_provider=None, reasoning_details=None,
@@ -3185,14 +3191,18 @@ class _StreamingCall(StreamingWaitMonitor):
         args or stamping "stop"."""
         full_content = "".join(content_parts) or None
         full_reasoning = "".join(reasoning_parts) or None
-        mock_tool_calls, has_truncated_tool_args = self._assemble_tool_calls(tool_calls_acc, finish_reason)
+        mock_tool_calls, has_invalid_tool_args = self._assemble_tool_calls(tool_calls_acc, finish_reason)
+        _malformed = any(getattr(tc.function, "arguments_defect", None) == "malformed"
+                         for tc in mock_tool_calls or ())
         # Zero-chunk guard: nothing usable = upstream error / malformed SSE.
         if finish_reason is None and not content_parts and not reasoning_parts and not refusal_parts and not tool_calls_acc:
             raise EmptyStreamError(
                 "Provider returned an empty stream with no finish_reason (possible upstream error or malformed SSE response).")
-        if has_truncated_tool_args and finish_reason is None:
+        if has_invalid_tool_args and finish_reason is None and not _malformed:
             # Partial args WITH finish_reason="length" is a real output cap; with NONE the
             # upstream dropped mid tool-call, and stamping "length" burns 3 useless retries.
+            # Malformed framing is excluded: the stub is the only entry to the boosted-cap
+            # truncation ladder, and a bigger cap cannot fix two calls in one slot.
             _dropped_names = [(tool_calls_acc[idx]["function"]["name"] or "?") for idx in sorted(tool_calls_acc)]
             logger.warning(
                 "Stream ended with no finish_reason while a tool call's arguments were still incomplete "
@@ -3208,7 +3218,13 @@ class _StreamingCall(StreamingWaitMonitor):
             logger.warning(
                 "Stream ended with no finish_reason after delivering text with no tool calls; treating as a mid-stream drop.")
             return _build_partial_stream_stub(role, full_content, full_reasoning, model_name, usage_obj)
-        effective_finish_reason = "length" if has_truncated_tool_args else (finish_reason or "stop")
+        if has_invalid_tool_args and not _malformed:
+            # Only genuinely incomplete args are token-cap evidence. Malformed framing
+            # (two complete objects in one slot) keeps the upstream finish reason so the
+            # response is rejected as invalid, not retried with a boosted output cap.
+            effective_finish_reason = "length"
+        else:
+            effective_finish_reason = finish_reason or "stop"
         provider_stream_error = _provider_stream_error_from_text(
             full_content or "", effective_finish_reason, response=getattr(stream, "response", None))
         if provider_stream_error is not None:

@@ -1456,11 +1456,36 @@ def classify_codex_soft_failure(agent: Any, response: Any) -> Tuple[Any, Dict[st
     return classified, agent._extract_api_error_context(exc)
 
 
+_MALFORMED_ARG_DETAIL = "Malformed tool-call arguments (invalid JSON)"
+
+
+def malformed_tool_call_args(response: Any) -> bool:
+    """True when a response carries a tool call whose assembled arguments were unrepairable
+    because of *framing* (a complete JSON value plus trailing bytes), not length cut-off.
+    A response the provider itself marked ``length`` (truncation path) or ``content_filter``
+    (deterministic refusal) is left to that path."""
+    for choice in getattr(response, "choices", None) or ():
+        # A provider-signalled terminal reason outranks the defect class: ``length`` is the
+        # truncation path's, and ``content_filter`` is a deterministic refusal whose handling
+        # (one fallback try, else return the refusal) must not be turned into a retry loop.
+        if getattr(choice, "finish_reason", None) in {"length", "content_filter"}:
+            continue
+        for tc in getattr(getattr(choice, "message", None), "tool_calls", None) or ():
+            if getattr(getattr(tc, "function", None), "arguments_defect", None) == "malformed":
+                return True
+    return False
+
+
 def validate_response_shape(agent: Any, response: Any) -> Tuple[bool, List[str]]:
     """Validate the raw provider response via the transport; ``(response_invalid,
     error_details)``. A Codex ``failed``/``cancelled`` status (e.g. quota exhaustion) is
     invalid so the fallback chain triggers; an empty Codex ``output`` with non-empty
     ``output_text`` is deferred to normalization."""
+    if malformed_tool_call_args(response):
+        # Concurrent calls concatenated into one slot: retrying the same request with a
+        # boosted output cap cannot fix framing, and executing a guessed split cannot be
+        # justified. Fail closed as an invalid response instead.
+        return True, [_MALFORMED_ARG_DETAIL]
     if agent._get_transport().validate_response(response):
         return False, []
     if response is None:
@@ -1514,6 +1539,12 @@ def describe_invalid_response(agent: Any, response: Any, api_duration: float) ->
     5xx) and the response time, instead of always assuming rate limiting."""
     error_msg = "Unknown"
     provider_name = "Unknown"
+    if malformed_tool_call_args(response):
+        # Name the real cause: the generic fast-response hint blames rate limiting, which
+        # misdirects triage of a framing defect toward caps/quota.
+        _model = getattr(response, "model", None)
+        return (_MALFORMED_ARG_DETAIL, f"model={_model}" if _model else "Unknown",
+                "provider emitted unrepairable tool-call JSON (concurrent calls concatenated)")
     _has_error = bool(response and hasattr(response, 'error') and response.error)
     if _has_error:
         # A typed ``ResponseError`` stringifies as its repr; show the provider's message.

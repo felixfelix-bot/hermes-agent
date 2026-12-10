@@ -103,6 +103,31 @@ The agent loop enforces strict message role alternation:
 
 Providers validate these sequences and will reject malformed histories.
 
+## Tool-Call Argument Defects
+
+Streamed `tool_call.arguments` are assembled per slot and then parsed. Unrepairable JSON is
+split into two classes, because only one of them is evidence about the output-token budget:
+
+| Class | Signature | Handling |
+|---|---|---|
+| `incomplete` | text stops mid-value or mid-string | output-cap/stream-drop: `finish_reason` is rewritten to `length` and the turn uses the truncation path (bounded retry with a boosted cap, or the mid-stream-drop stub). |
+| `malformed` | one complete JSON value followed by more bytes (concurrent calls concatenated into a single slot) | **not** a token-cap symptom: the upstream `finish_reason` is preserved (and a stream that died with **no** finish_reason does not get the mid-stream-drop stub either), so `validate_response_shape` rejects the response as `Malformed tool-call arguments (invalid JSON)` and it goes through invalid-response recovery instead of a boosted-cap retry. |
+
+The assembler never guesses where a concatenated payload should be split — executing a
+speculative split would run a tool the model may not have intended. The pre-existing repairer
+runs first, so this guarantee is exactly: **a slot holding two complete JSON values is never
+repaired into its first value** (checked over the 12×12×9 cross-product and a 20k randomized
+sweep); such a payload fails validation as malformed. A payload whose only trailing bytes are
+closers/separators (`{"cmd":"echo A"}}`, `{"a":1},]`) is still repaired to its first value — that
+is pre-existing behaviour, unchanged by this classification.
+
+Scope: `arguments_defect` is tagged only by the **streaming chat-completions** assembler
+(`chat_completion_helpers._assemble_tool_calls`). Non-streaming chat completions, Anthropic,
+Bedrock and Codex never tag, so `malformed_tool_call_args()` is inert on those wires. Valid
+parallel calls with distinct indices/IDs and fragmented argument accumulation are unaffected.
+`agent/message_sanitization.py::tool_args_defect` owns the classification;
+`agent/turn_recovery.py::malformed_tool_call_args` consumes it at validation.
+
 ## Interruptible API Calls
 
 API requests are wrapped in `_interruptible_api_call()` which runs the actual HTTP call in a background thread while monitoring an interrupt event:

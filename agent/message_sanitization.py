@@ -282,6 +282,23 @@ def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
     return "{}"
 
 
+def tool_args_defect(raw_args: str) -> str:
+    """Classify an unrepairable ``tool_call.arguments`` payload: ``"malformed"`` when a
+    complete JSON value is followed by more bytes (concurrent calls concatenated into one
+    slot — no truncation involved), ``"incomplete"`` when the text simply stops mid-value
+    or mid-string (the token-cap / stream-drop signature). Never guesses a split."""
+    text = raw_args.strip() if isinstance(raw_args, str) else ""
+    if not text:
+        return "incomplete"
+    try:
+        _value, end = json.JSONDecoder().raw_decode(text)
+    except (json.JSONDecodeError, ValueError):
+        return "incomplete"
+    # A complete value plus any trailing bytes is a second call crammed into this slot;
+    # whether that tail is itself complete or cut short, the defect is malformed framing.
+    return "malformed"
+
+
 def close_interrupted_tool_sequence(messages: list, final_response: Any = None) -> bool:
     """Append a synthetic assistant turn when an interrupted tail is a tool result: a transcript
     ending on a raw ``tool`` message makes the next user message land as ``tool → user``, an
