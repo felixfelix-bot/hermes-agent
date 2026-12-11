@@ -798,6 +798,25 @@ def _strike_dead_pid_workers(kb, boards, *, pid_alive=None, now_fn=None,
                     continue
                 if alive_fn(wpid):
                     continue
+                # A worker that died before writing a single byte of its own run
+                # (interpreter/profile startup, or the gateway being torn down
+                # under it) ran nothing about the card: the per-board sweep
+                # re-readies it without charging a failure, and a strike here
+                # would block the card anyway — a spawn-path flap reported as a
+                # broken card (#t_55403134 runs 17/18: struck out at 8s and 15s,
+                # zero bytes in the log, then hard-blocked 2/2).
+                #
+                # A real spawn-path loop is still bounded without this pass:
+                # ``detect_crashed_workers``' respawn backoff plus the windowed
+                # max-respawn cap (6/24h -> ``quarantined``) hold it. The strike
+                # ledger's job is the *crash* loop, which by definition produced
+                # output.
+                _silent = getattr(_kbd(), "_worker_run_silent", None)
+                if _silent is not None and _silent(tid, board=slug):
+                    logger.info(
+                        "kanban reclaim-loop breaker: %s died with a blank run log "
+                        "(launch flap) — not striking", tid)
+                    continue
                 entry = ledger.get(tid) or {}
                 strikes = int(entry.get("count", 0)) + 1
                 if strikes >= RECLAIM_BLOCK_AFTER:

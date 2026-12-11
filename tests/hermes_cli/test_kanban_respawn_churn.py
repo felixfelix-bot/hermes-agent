@@ -30,6 +30,8 @@ def _clean_knobs(monkeypatch):
         "HERMES_KANBAN_RESPAWN_BACKOFF_BASE_SECONDS",
         "HERMES_KANBAN_RESPAWN_BACKOFF_MAX_SECONDS",
         "HERMES_KANBAN_MAX_RESPAWNS_PER_WINDOW",
+        "HERMES_KANBAN_LAUNCH_FLAP_COOLDOWN_SECONDS",
+        "HERMES_KANBAN_LAUNCH_FLAP_MAX_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -138,3 +140,109 @@ def test_churn_layer_disabled_by_zero_cap(conn, monkeypatch):
     tid = _make_ready_task(conn)
     _insert_spawned_events(conn, tid, 20)
     assert kbd.check_respawn_guard(conn, tid) is None
+
+
+# ── launch flaps: bounded without charging the card ────────────────────────
+
+def _close_launch_flap_run(c, tid, *, ended_at=None):
+    """Close the task's open run the way the dead-worker sweep books a flap.
+
+    Driven through ``_end_run`` rather than a hand-written metadata literal, so a
+    change to the serializer (spacing, key order) can never silently stop the
+    exclusion logic while this test stays green.
+    """
+    run_id = kb._end_run(
+        c, tid, outcome="crashed", error="died before doing any work",
+        metadata={"launch_flap": True},
+    )
+    assert run_id is not None
+    # What ``_reclaim_dead_workers`` does after closing the run: the card goes back
+    # to its phase and the claim is released, so the next claim can win.
+    c.execute(
+        "UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, "
+        "worker_pid=NULL, worker_started_at=NULL WHERE id=?", (tid,))
+    if ended_at is not None:
+        c.execute("UPDATE task_runs SET ended_at=? WHERE id=?", (ended_at, run_id))
+    c.commit()
+    return run_id
+
+
+def test_launch_flap_is_bounded_by_a_short_backoff_not_a_block(conn):
+    """A spawn-path flap ran nothing: the card must not look broken, but the loop
+    still needs spacing. Short cooldown, never a strike/quarantine."""
+    tid = _make_ready_task(conn)
+    kb.claim_task(conn, tid)
+    kb._append_event(conn, tid, "spawned", {"pid": 5001}, run_id=kb._current_run_id(conn, tid))
+    _close_launch_flap_run(conn, tid)
+
+    assert kbd.check_respawn_guard(conn, tid) == "launch_flap_cooldown"
+    task = kb.get_task(conn, tid)
+    assert task is not None and task.consecutive_failures == 0
+
+    # Past the cooldown the card spawns again — no backoff, no auth blocker,
+    # no recent-success hold.
+    conn.execute(
+        "UPDATE task_runs SET ended_at = ? WHERE task_id = ? AND outcome='crashed'",
+        (int(time.time()) - 3600, tid),
+    )
+    conn.commit()
+    assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_launch_flap_does_not_lift_the_active_pr_guard(conn):
+    """A flap says nothing about whether the card's work already landed: a card
+    with a landed PR must still be held, or a spawn-path flap re-spawns it into a
+    duplicate PR (#t_2b9974b6 review round 1)."""
+    tid = _make_ready_task(conn)
+    kb.add_comment(
+        conn, tid, author="worker-base",
+        body="Opened PR https://github.com/acme/repo/pull/792 (commit 8a744671).",
+    )
+    kb.claim_task(conn, tid)
+    kb._append_event(conn, tid, "spawned", {"pid": 7001}, run_id=kb._current_run_id(conn, tid))
+    # Park the flap long enough ago that only the PR guard can hold the card.
+    _close_launch_flap_run(conn, tid, ended_at=int(time.time()) - 3600)
+
+    assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+    # The review lane consumes a PR as its input, so it still spawns.
+    assert kbd.check_respawn_guard(conn, tid, lane="review") is None
+
+
+def test_launch_flap_streak_limit_tracks_the_backoff_cap(monkeypatch):
+    """The streak scan depth must cover the point where the cooldown saturates —
+    a hard-coded limit only happens to match the default knobs."""
+    monkeypatch.setenv("HERMES_KANBAN_LAUNCH_FLAP_COOLDOWN_SECONDS", "1")
+    monkeypatch.setenv("HERMES_KANBAN_LAUNCH_FLAP_MAX_SECONDS", str(2 ** 20))
+    assert kbd._launch_flap_streak_limit() >= 21
+    # Once the cap is reached the answer cannot change, so the scan stops there.
+    assert kbd._launch_flap_cooldown(kbd._launch_flap_streak_limit()) == 2 ** 20
+
+    monkeypatch.setenv("HERMES_KANBAN_LAUNCH_FLAP_MAX_SECONDS", "0")
+    assert kbd._launch_flap_streak_limit() >= 2
+
+
+def test_launch_flap_streak_backs_off_exponentially_and_caps(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_LAUNCH_FLAP_COOLDOWN_SECONDS", "60")
+    monkeypatch.setenv("HERMES_KANBAN_LAUNCH_FLAP_MAX_SECONDS", "900")
+    assert kbd._launch_flap_cooldown(0) == 0
+    assert kbd._launch_flap_cooldown(1) == 60
+    assert kbd._launch_flap_cooldown(3) == 240
+    assert kbd._launch_flap_cooldown(50) == 900
+
+
+def test_launch_flaps_do_not_consume_the_respawn_churn_cap(conn):
+    """Six flaps in a day must not quarantine the card: the cap counts real spawns."""
+    tid = _make_ready_task(conn)
+    for i in range(6):
+        kb.claim_task(conn, tid)
+        run_id = kb._current_run_id(conn, tid)
+        kb._append_event(conn, tid, "spawned", {"pid": 6000 + i}, run_id=run_id)
+        _close_launch_flap_run(conn, tid)
+    # The freshest flap still owes its cooldown, but the churn cap must not fire.
+    reason = kbd.check_respawn_guard(conn, tid)
+    assert reason is not None and not reason.startswith("respawn_churn:")
+    assert reason == "launch_flap_cooldown"
+
+    # Control: real spawns on the same card still trip the cap.
+    _insert_spawned_events(conn, tid, 6)
+    assert (kbd.check_respawn_guard(conn, tid) or "").startswith("respawn_churn:")

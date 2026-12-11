@@ -84,6 +84,15 @@ _FILESYSTEM_ACCESS_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Cooldown after a launch-flap requeue (the worker died before writing a byte of
+# its own run — spawn-path flap, interpreter start, or a dispatcher restart under
+# it). Without it a flapping spawn path re-spawns on the very next tick and burns
+# the 24h max-respawn budget in minutes, which quarantines a perfectly good card
+# for a host-side fault. Short on purpose: the flap is not the card's problem, so
+# it should never look like one on the board.
+DEFAULT_LAUNCH_FLAP_COOLDOWN_SECONDS = 60
+DEFAULT_LAUNCH_FLAP_MAX_SECONDS = 900  # 15 min ceiling while the spawn path is broken
+
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 
@@ -165,6 +174,11 @@ def _respawn_churn_reason(conn: sqlite3.Connection, task_id: str) -> Optional[st
     without incrementing ``consecutive_failures`` — so a bounce loop cannot spin
     forever just because no counter was ticked. Env-tunable
     (``HERMES_KANBAN_MAX_RESPAWNS_PER_WINDOW``); 0 disables the layer.
+
+    Launch flaps are NOT counted: the worker died before doing anything, so the
+    card never actually ran, and quarantining it for 24h would report a host-side
+    spawn fault as a broken card. That loop is bounded instead by the flap
+    backoff in :func:`check_respawn_guard`, which never touches the card's state.
     """
     max_respawns = _env_int(
         "HERMES_KANBAN_MAX_RESPAWNS_PER_WINDOW", DEFAULT_MAX_RESPAWNS_PER_WINDOW)
@@ -174,8 +188,13 @@ def _respawn_churn_reason(conn: sqlite3.Connection, task_id: str) -> Optional[st
     try:
         n = conn.execute(
             "SELECT COUNT(*) FROM task_events "
-            "WHERE task_id = ? AND kind = 'spawned' AND created_at >= ?",
-            (task_id, cutoff),
+            "WHERE task_id = ? AND kind = 'spawned' AND created_at >= ? "
+            "  AND (run_id IS NULL OR run_id NOT IN ("
+            "        SELECT id FROM task_runs "
+            "         WHERE task_id = ? "
+            "           AND json_extract(CASE WHEN json_valid(metadata) "
+            "                THEN metadata ELSE json_object() END, '$.launch_flap') = 1))",
+            (task_id, cutoff, task_id),
         ).fetchone()[0]
     except Exception:
         return None
@@ -185,6 +204,54 @@ def _respawn_churn_reason(conn: sqlite3.Connection, task_id: str) -> Optional[st
             f"{_RESPAWN_WINDOW_SECONDS // 3600}h (cap {max_respawns})"
         )
     return None
+
+
+def _launch_flap_streak_limit() -> int:
+    """How many trailing runs ``_launch_flap_streak`` must read to be exact.
+
+    The cooldown saturates at ``_MAX`` once ``base * 2**(streak-1) >= max``, so
+    longer streaks cannot change the answer. Deriving the scan depth from the
+    knobs keeps the limit coupled to the intent instead of a hard-coded 10 that
+    happens to be enough for the defaults.
+    """
+    base = _env_int(
+        "HERMES_KANBAN_LAUNCH_FLAP_COOLDOWN_SECONDS", DEFAULT_LAUNCH_FLAP_COOLDOWN_SECONDS)
+    if base <= 0:
+        return 1
+    cap = _env_int("HERMES_KANBAN_LAUNCH_FLAP_MAX_SECONDS", DEFAULT_LAUNCH_FLAP_MAX_SECONDS)
+    # streak at which base * 2**(streak-1) first reaches the cap, plus headroom.
+    needed = 1
+    while base * (2 ** (needed - 1)) < cap and needed < 64:
+        needed += 1
+    return max(1, needed + 1)
+
+
+def _launch_flap_streak(conn: sqlite3.Connection, task_id: str) -> int:
+    """Trailing run of closed runs that were launch flaps (0 when the latest is not)."""
+    rows = conn.execute(
+        "SELECT outcome, metadata FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY id DESC LIMIT ?",
+        (task_id, _launch_flap_streak_limit()),
+    ).fetchall()
+    streak = 0
+    for row in rows:
+        if row["outcome"] != "crashed":
+            break
+        if not _kb._json_dict(row["metadata"]).get("launch_flap"):
+            break
+        streak += 1
+    return streak
+
+
+def _launch_flap_cooldown(streak: int) -> int:
+    """``base * 2**(streak-1)``, capped — a permanently broken spawn path backs off."""
+    base = _env_int(
+        "HERMES_KANBAN_LAUNCH_FLAP_COOLDOWN_SECONDS", DEFAULT_LAUNCH_FLAP_COOLDOWN_SECONDS)
+    if base <= 0 or streak <= 0:
+        return 0
+    cap = _env_int("HERMES_KANBAN_LAUNCH_FLAP_MAX_SECONDS", DEFAULT_LAUNCH_FLAP_MAX_SECONDS)
+    return min(base * (2 ** (streak - 1)), cap)
 
 
 @dataclass
@@ -360,21 +427,184 @@ _EXIT_TRAILER_RE = re.compile(
     r"^" + re.escape(KANBAN_WORKER_EXIT_TRAILER) + r"(\d+)\s*$", re.MULTILINE,
 )
 
+# A boundary is a WHOLE line of exactly this shape, anchored and validated. That
+# matters: the marker string is ordinary text a worker prints whenever it reads or
+# edits this module — this card's own log held 63 such quotes and 0 real
+# boundaries — and an unanchored search takes the last quote for the boundary,
+# truncates the run's real output out of its segment, and books the run as a
+# launch flap with its verdict discarded: the exact defect the boundary exists to
+# fix (#t_2b9974b6 review round 1).
+_RUN_START_MARKER = "[kanban-worker-run] run="
+_RUN_BOUNDARY_RE = re.compile(
+    rb"(?m)^" + re.escape(_RUN_START_MARKER.encode())
+    + rb"\S{1,32} started=\d{1,20}\r?$"
+)
+# Backwards scan granularity for the boundary (a segment can exceed any single
+# diagnostic window, and a mis-attributed trailer is exactly the bug this fixes).
+_RUN_SCAN_CHUNK_BYTES = 65536
+# How many bytes past each window's later edge are read as lookahead, so ``$``
+# only matches a WHOLE boundary line and never a truncation at the scan edge.
+# Generous relative to the ~85-byte maximum shape in ``_RUN_BOUNDARY_RE``.
+_RUN_BOUNDARY_CARRY_BYTES = 256
+# Enough to cover the CLI's exit summary / panel chrome for the board diagnostic.
+_RUN_TAIL_BYTES = 6000
+
+# A provider wall the turn could not outrun is a quota outage, not a skipped
+# terminal call: the CLI's own failure envelope (``agent/turn_recovery.py``,
+# ``agent/turn_failure_copy.py``) is the only thing matched, so worker prose that
+# merely cites a 429 cannot reclassify a genuine missing verdict.
+_PROVIDER_WALL_TAIL_RE = re.compile(
+    r"(api (?:call )?failed after \d+ retries"
+    r"|all providers exhausted"
+    r"|capacity_exhausted\"?\s*:\s*true"
+    r"|rate[- ]limited after \d+ retries)",
+    re.IGNORECASE,
+)
+# The wall sits at the very end of a run's output; a longer window would start
+# matching earlier, unrelated retry chatter from the same attempt.
+_PROVIDER_WALL_TAIL_CHARS = 800
+
+
+def _worker_run_start(task_id: str, board: Optional[str] = None) -> Optional[int]:
+    """Byte offset where the CURRENT run's output begins; None when there is no log.
+
+    ``0`` when no boundary marker exists (a log from an older build, or a
+    fixture): the whole file is then that run's output, which is the pre-boundary
+    behaviour and keeps those logs bookable.
+
+    Only a whole, correctly shaped boundary LINE counts (``_RUN_BOUNDARY_RE``): the
+    marker is ordinary text a worker prints whenever it reads or edits this module
+    (this card's own log held 63 such quotes and 0 real boundaries), and a bare
+    substring search would truncate the run's own output at the last quote of it
+    and book a working run as a launch flap.
+
+    Scans backwards one chunk at a time. Each window carries one real byte of
+    context on its earlier edge (so ``^`` is only honoured at a genuine line
+    start) and ``_RUN_BOUNDARY_CARRY_BYTES`` of lookahead on its later edge (so
+    ``$`` only matches a whole line, never a truncation).
+    """
+    try:
+        path = _kb.worker_log_path(task_id, board=board)
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size == 0:
+        return 0
+    try:
+        with open(path, "rb") as f:
+            pos = size
+            while pos > 0:
+                start = max(0, pos - _RUN_SCAN_CHUNK_BYTES)
+                prefix = b""
+                if start > 0:
+                    f.seek(start - 1)
+                    # A window that begins mid-line must not expose position 0 as
+                    # a ``^`` line start; only a real preceding newline may.
+                    prefix = f.read(1)
+                    if prefix != b"\n":
+                        prefix = b"\x00"
+                read_end = min(size, pos + _RUN_BOUNDARY_CARRY_BYTES)
+                f.seek(start)
+                window = prefix + f.read(read_end - start)
+                base = start - len(prefix)
+                at_eof = read_end >= size
+                # NEWEST first: the last REAL boundary wins. A candidate whose line
+                # has no terminator inside the window is a truncation at the scan
+                # edge (only accepted when the window really does reach EOF), so it
+                # is skipped in favour of the next candidate — otherwise the last
+                # 256 bytes of an arbitrary chunk could pin the offset mid-file.
+                for m in reversed(list(_RUN_BOUNDARY_RE.finditer(window))):
+                    nl = window.find(b"\n", m.end())
+                    if nl != -1:
+                        return base + nl + 1
+                    if at_eof:
+                        # The marker line is all this run wrote so far.
+                        return size
+                pos = start
+    except OSError:
+        return 0
+    return 0
+
+
+def _worker_run_tail(
+    task_id: str, board: Optional[str] = None, max_bytes: int = _RUN_TAIL_BYTES,
+) -> Optional[str]:
+    """The tail of THIS run's log segment; None when there is no log at all.
+
+    Everything after the last ``[kanban-worker-run]`` boundary belongs to the run
+    being reclaimed, so a previous attempt's words can never be reported as this
+    run's verdict.
+    """
+    start = _worker_run_start(task_id, board=board)
+    if start is None:
+        return None
+    try:
+        path = _kb.worker_log_path(task_id, board=board)
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(start, size - max_bytes))
+            return f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
 
 def _worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional[int]:
     """Exit code from the trailer the worker CLI wrote to its own log; None when absent.
 
     The durable twin of ``_recent_worker_exits``: written by the worker itself
     (``hermes_cli.quiet_single_query.exit_single_query``), so it is there whether
-    or not the process running this sweep ever reaped the worker. Last trailer
-    wins — the log is append-mode across re-runs.
+    or not the process running this sweep ever reaped the worker. Only THIS run's
+    trailer counts: an earlier attempt's ``rc=75`` must not be re-booked against a
+    spawn that wrote nothing and left no trailer of its own.
     """
-    try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
-    except Exception:
-        return None
-    matches = _EXIT_TRAILER_RE.findall(raw or "")
+    tail = _worker_run_tail(task_id, board=board)
+    matches = _EXIT_TRAILER_RE.findall(tail or "")
     return int(matches[-1]) if matches else None
+
+
+def _worker_wrote_nothing(task_id: str, board: Optional[str] = None) -> bool:
+    """True when this run's own log segment exists and holds no bytes.
+
+    The log is append-mode across re-runs (``_open_worker_log``), so neither the
+    file's existence nor its mtime tells the runs apart. Its own segment begins at
+    the spawn-time boundary line, so "nothing after the boundary" means the run
+    never reached its first print: it died during interpreter/profile startup (or
+    the dispatching gateway was torn down under it), and nothing about the card ran.
+
+    A MISSING log is ``False``, deliberately: ``_default_spawn`` opens (and so
+    creates) the log before launching the child, and a log with no boundary marker
+    at all is pre-boundary — the whole file then counts as the run's output. Both
+    fall back to the ordinary crash booking, because "no evidence" must never be
+    read as "nothing ran" and hand a looping card a free pass.
+    """
+    start = _worker_run_start(task_id, board=board)
+    if start is None:
+        return False
+    return _segment_is_blank(task_id, start, board=board)
+
+
+def _worker_run_silent(task_id: str, board: Optional[str] = None) -> bool:
+    """Alias kept for the gateway strike pass: "the run left no output at all".
+
+    Same predicate as :func:`_worker_wrote_nothing`; named from the caller's point
+    of view (both refuse to treat a missing log as silence).
+    """
+    return _worker_wrote_nothing(task_id, board=board)
+
+
+def _segment_is_blank(task_id: str, start: int, *, board: Optional[str] = None) -> bool:
+    """True when the log holds no non-whitespace byte from offset *start* on."""
+    try:
+        path = _kb.worker_log_path(task_id, board=board)
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            if f.tell() - start > 4096:
+                return False  # wrote plenty; no need to read it
+            f.seek(start)
+            return not f.read().strip()
+    except OSError:
+        return False
 
 
 def reap_worker_zombies() -> "list[int]":
@@ -1061,15 +1291,14 @@ _PROTOCOL_VIOLATION_ERROR = (
     # ``kanban_complete`` / ``kanban_block`` / ``kanban_request_review``. Overwhelmingly the work itself succeeded and only the
     # paperwork was skipped, so a retry usually completes; the corrective sentence below is surfaced to the
     # retry worker via the prior-attempt error in ``build_worker_context`` (guidance approach from #61817).
-    # Keep this short: ``_record_task_failure`` caps the stored error at 500 chars and the worker's own
-    # last output (``_worker_final_output``, up to 400 chars) is appended after it — a longer preamble
-    # truncates away the worker's explanation, which is the part the board and the retry worker need.
-    "worker exited cleanly (rc=0) without kanban_complete, kanban_block "
-    "or kanban_request_review — protocol violation. "
-    "If the prior run already did the work, verify it and "
-    "report it via kanban_complete (or kanban_request_review); "
-    "a run without a terminal kanban call counts as failed no "
-    "matter what it did."
+    # Keep this SHORT: ``_record_task_failure`` caps the stored error at 500 chars and the worker's own
+    # last output (``_worker_final_output``, up to 400 chars) is appended after it. The previous 301-char
+    # preamble left only 176 chars of the worker's explanation — the part the board and the retry worker
+    # actually need — so this fits in ~200 and still carries the #61817 corrective sentence.
+    "protocol violation: exited rc=0 with no terminal kanban call "
+    "(complete/block/request_review). If the prior run already did the work, verify it "
+    "and report it with kanban_complete instead of redoing it; the run counts as "
+    "failed regardless."
 )
 
 
@@ -1090,14 +1319,15 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     summary, rule lines and the ``session_id:`` trailer; returns "" (never raises)
     on a missing/empty log.
 
+    Reads only the CURRENT run's segment (``_worker_run_tail``): the log is
+    append-mode, so an unbounded tail read reports a previous attempt's last words
+    as this run's verdict — the run-22 misbooking on t_4744576c.
+
     ``board`` must come from the dispatching tick: ambient current-board resolution
     is wrong for every board but the one the dispatcher thread happens to call
     "current", so the log would silently not be found.
     """
-    try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
-    except Exception:
-        return ""
+    raw = _worker_run_tail(task_id, board=board)
     if not raw:
         return ""
     raw = _EXIT_TRAILER_RE.sub("", raw)
@@ -1126,12 +1356,39 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    launch_flap: bool = False
+    """The worker died before writing a single byte of this run's log (interpreter /
+    profile startup, or the dispatching gateway being torn down under it). Nothing
+    about the card ran, so it is booked like an infrastructure spawn refusal: the run
+    closes and the card returns to its phase, but the unified failure counter and the
+    breaker are untouched. See ``_worker_wrote_nothing``."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
         # doesn't show a phantom crash for a quota wall.
         return "rate_limited" if self.rate_limited else "crashed"
+
+
+def _provider_wall_in_run(task_id: str, board: Optional[str] = None) -> bool:
+    """True when this run's own output ENDS in the CLI's provider-failure envelope.
+
+    A quota/capacity wall the turn could not outrun surfaces as the assistant's
+    final text (``agent/turn_recovery.py::max_retries_exhausted_result``) — and on
+    the ``-q`` path the process can still exit 0 (measured: t_4744576c run 22,
+    ``HTTP 503 {"error": "all providers exhausted (flat router)",
+    "capacity_exhausted": true}``). Booked as a clean exit that becomes a
+    ``protocol_violation``, so a provider outage spends the card's violation streak
+    and the board shows a bogus verdict instead of the outage.
+
+    Only the last few hundred chars are searched, and only for envelope shapes the
+    CLI itself emits, so worker prose quoting an HTTP status cannot reclassify a
+    genuine missing verdict.
+    """
+    tail = _worker_run_tail(task_id, board=board)
+    if not tail:
+        return False
+    return bool(_PROVIDER_WALL_TAIL_RE.search(tail[-_PROVIDER_WALL_TAIL_CHARS:]))
 
 
 def _classify_dead_worker(
@@ -1173,6 +1430,18 @@ def _classify_dead_worker_exit(
         if logged is not None:
             kind, code = _exit_code_kind(logged)
     if kind == "clean_exit":
+        if task_id and _provider_wall_in_run(task_id, board=board):
+            # The turn ended on a provider capacity/quota wall, not on a skipped
+            # terminal call: charge it to the outage, never to the card's
+            # violation streak (the "verdict is lost" symptom of #t_4744576c).
+            return _DeadWorker(
+                "rate_limited", code,
+                f"pid {pid} exited on a provider capacity wall (rc=0 after a failed turn) — "
+                "requeued without counting a failure",
+                "rate_limited",
+                {"pid": pid, "claimer": claimer, "exit_code": code, "provider_wall": True},
+                rate_limited=True,
+            )
         # rc=0 while still ``running``: usually the work succeeded and only the
         # paperwork was skipped; the corrective sentence reaches the retry
         # worker via ``build_worker_context``.
@@ -1210,6 +1479,31 @@ def _classify_dead_worker_exit(
         error_text = f"pid {pid} exited with code {code}"
     elif kind == "signaled":
         error_text = f"pid {pid} killed by signal {code}"
+    elif kind == "unknown" and task_id and _worker_wrote_nothing(task_id, board=board):
+        # No reap entry and no exit trailer: the worker never reached its own exit
+        # epilogue. If it also wrote NOTHING for this run it died during startup, so
+        # nothing about the card ran and the unified budget must not be spent on it
+        # (same doctrine as the #114720 infrastructure spawn refusal).
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} died before doing any work (no output from this run — interpreter/"
+            "profile startup or a dispatcher restart); requeued without counting a failure",
+            "crashed",
+            {"pid": pid, "claimer": claimer, "launch_flap": True},
+            launch_flap=True,
+        )
+    elif kind == "unknown" and task_id and _provider_wall_in_run(task_id, board=board):
+        # Same provider wall as the clean-exit arm, but the process died without a
+        # trailer (gateway flap / OOM during the outage). The wall is still the
+        # verdict: a quota outage must not spend the card's retry budget.
+        return _DeadWorker(
+            "rate_limited", code,
+            f"pid {pid} died during a provider capacity wall (no exit trailer) — "
+            "requeued without counting a failure",
+            "rate_limited",
+            {"pid": pid, "claimer": claimer, "provider_wall": True},
+            rate_limited=True,
+        )
     else:
         error_text = f"pid {pid} not alive"
     event_payload = {"pid": pid, "claimer": claimer}
@@ -1256,7 +1550,9 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 continue
 
             pid = int(row["worker_pid"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], task_id=row["id"], board=board)
+            dead = _classify_dead_worker(
+                pid, row["claim_lock"], task_id=row["id"], board=board,
+            )
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1285,12 +1581,13 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or dead.protocol_violation or dead.launch_flap:
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``:
                 # a rate-limited requeue must show ``check_respawn_guard`` a quota
                 # blocker; a below-budget protocol violation never reaches
                 # ``_record_task_failure`` (which stamps this column), yet the
-                # board UI and retry worker need the corrective message.
+                # board UI and retry worker need the corrective message; and a
+                # launch flap ran nothing, so it must not consume the card's budget.
                 conn.execute(
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
                     (dead.error_text[:500], row["id"]),
@@ -1319,6 +1616,12 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
         error_text = dead.error_text
+        if dead.launch_flap:
+            # The worker died before doing anything: the run is closed and the card
+            # is already back in its phase with the error stamped (see
+            # ``_reclaim_dead_workers``). Charging it here is what turned a gateway
+            # flap into a "card failed 2/2 → blocked" lie.
+            continue
         if dead.protocol_violation:
             streak = _protocol_violation_streak(conn, tid)
             trow = conn.execute("SELECT max_retries FROM tasks WHERE id = ?", (tid,)).fetchone()
@@ -1645,6 +1948,23 @@ def check_respawn_guard(
             ended_at = latest_run["ended_at"]
             if ended_at is not None and (now - int(ended_at)) < rl_cooldown:
                 return "infrastructure_cooldown"
+    if latest_run is not None and latest_run["outcome"] == "crashed":
+        # A launch flap ran nothing: re-spawn on a short, exponentially growing
+        # cooldown rather than on the next tick, and never charge it to the card
+        # (see the launch_flap arm in _classify_dead_worker_exit). The flap
+        # cooldown replaces the failure/backoff/recent-success guards below — none
+        # of them describe a spawn-path fault — but ``active_pr`` still applies:
+        # a flap says nothing about whether the card's work already landed, and
+        # re-spawning a card with a PR is exactly the duplicate-PR risk that guard
+        # exists to prevent.
+        if _kb._json_dict(latest_run["metadata"]).get("launch_flap"):
+            flap_wait = _launch_flap_cooldown(_launch_flap_streak(conn, task_id))
+            ended_at = latest_run["ended_at"]
+            if flap_wait > 0 and ended_at is not None and (now - int(ended_at)) < flap_wait:
+                return "launch_flap_cooldown"
+            if lane == "review":
+                return None
+            return _active_pr_reason(conn, task_id, now)
     if latest_run is not None and latest_run["outcome"] == "rate_limited":
         if rl_cooldown <= 0:
             # Cooldown disabled — respawn immediately, skipping blocker_auth so
@@ -1719,11 +2039,24 @@ def check_respawn_guard(
             return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
+    return _active_pr_reason(conn, task_id, now)
+
+
+def _active_pr_reason(
+    conn: sqlite3.Connection, task_id: str, now: int,
+) -> Optional[str]:
+    """``"active_pr"`` when a recent comment names a PR the card already opened.
+
+    Exception: a handoff AFTER the newest PR comment (operator reassign, reviewer
+    changes_requested, review reopen) names the profile that must now work on THAT
+    PR — a closer or the implementer finishing it, not a duplicate implementation
+    (#111910). A crash/reclaim is not a handoff, so the worker that opened the PR
+    is still not re-spawned against it.
+
+    Shared by the ordinary ready-lane guard and the launch-flap arm: a flap says
+    nothing about whether the card's work already landed, so it must not lift this
+    guard.
+    """
     pr_cutoff = now - _RESPAWN_GUARD_PR_WINDOW
     for c in conn.execute(
         "SELECT body, created_at FROM task_comments "
@@ -1743,7 +2076,6 @@ def check_respawn_guard(
         if any(_is_handoff_event(e["kind"], e["payload"]) for e in events):
             return None
         return "active_pr"
-
     return None
 
 
@@ -2852,13 +3184,46 @@ def _open_worker_log(task: Task, board: Optional[str]):
     """Append-mode per-task log (a re-run on unblock appends, never overwrites),
     rotated first. Anchored at the board root (not the shared kanban root) so
     `hermes kanban log` reads its own file and boards sharing task ids don't
-    collide."""
+    collide.
+
+    Appends a ``[kanban-worker-run] run=<id> started=<epoch>`` boundary line
+    before the child is launched. Everything after the last boundary is the
+    current run's output, which is what the dead-worker sweep is allowed to read
+    (``_worker_run_tail``): without it an append-mode log silently attributes the
+    previous attempt's tail — including its provider error — to this run
+    (#t_4744576c), and a spawn that dies before writing a byte is
+    indistinguishable from one that worked.
+    """
     log_dir = _kb.worker_logs_dir(board=board)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{task.id}.log"
     rotate_bytes, backup_count = worker_log_rotation_config()
     _rotate_worker_log(log_path, rotate_bytes, backup_count)
-    return open(log_path, "ab")
+    log_f = open(log_path, "ab")
+    try:
+        # The boundary is matched as a whole line, so it must START a line: an
+        # append after a segment that ended mid-line would leave the marker
+        # unanchored, the reader would find no boundary, and the stale-verdict bug
+        # this boundary exists to fix would come back.
+        needs_nl = False
+        try:
+            if log_f.tell() > 0:
+                with open(log_path, "rb") as probe:
+                    probe.seek(-1, 2)
+                    needs_nl = probe.read(1) not in (b"\n", b"")
+        except OSError:
+            needs_nl = False
+        marker = (
+            (("\n" if needs_nl else "")
+             + f"{_RUN_START_MARKER}{task.current_run_id or '?'} "
+             + f"started={int(time.time())}\n")
+        )
+        log_f.write(marker.encode("utf-8"))
+        log_f.flush()
+    except Exception:
+        # The boundary is a diagnostic aid; never fail a spawn over it.
+        _kb._log.debug("kanban dispatch: failed to write run boundary to %s", log_path, exc_info=True)
+    return log_f
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:

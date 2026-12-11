@@ -174,6 +174,60 @@ def test_live_worker_is_never_struck(ledger):
     assert _status(conn, "t_dead") == "running"
 
 
+def _stub_kbd(*, silent: set[str]):
+    """Stand-in for ``hermes_cli.kanban_db_dispatch`` with a fixed blank-run set."""
+
+    class _Stub:
+        @staticmethod
+        def _worker_run_silent(task_id, board=None):
+            return task_id in silent
+
+    return _Stub()
+
+
+def test_blank_run_death_is_not_struck(ledger, monkeypatch):
+    # A worker that died before writing a byte of its own run (spawn-path flap,
+    # startup, gateway teardown) ran nothing about the card. Striking it here
+    # blocked a card whose branch/PR were fine (#t_55403134 runs 17/18: dead at
+    # 8s and 15s with an empty log, hard-blocked 2/2). The per-board sweep
+    # re-readies it without charging a failure; this pass must stay out.
+    import gateway.kanban_watchers_dispatcher as kwd
+
+    monkeypatch.setattr(kwd, "_kbd", lambda: _stub_kbd(silent={"t_dead"}))
+    kb, conn = _rows_kb(1000000)
+
+    assert _strike_dead_pid_workers(kb, BOARD, now_fn=lambda: 1000000) == []
+    assert kb.blocked == []
+    assert kw._load_reclaim_backoff() == {}
+    assert _status(conn, "t_dead") == "running"
+
+
+def test_death_that_wrote_output_is_still_struck(ledger, monkeypatch):
+    # Control for the skip: the crash loop this pass exists to stop produced
+    # output, so it must keep accruing strikes.
+    import gateway.kanban_watchers_dispatcher as kwd
+
+    monkeypatch.setattr(kwd, "_kbd", lambda: _stub_kbd(silent=set()))
+    kb, conn = _rows_kb(1000000)
+
+    assert _strike_dead_pid_workers(kb, BOARD, now_fn=lambda: 1000000) == ["t_dead"]
+    assert _status(conn, "t_dead") == "blocked"
+    assert kw._load_reclaim_backoff()["t_dead"]["count"] == 1
+
+
+def test_build_without_the_silence_predicate_still_strikes(ledger, monkeypatch):
+    # The skip is resolved with getattr: an older dispatch module (or a plugin
+    # shim) that lacks `_worker_run_silent` must not silently disable the
+    # breaker for every card.
+    import gateway.kanban_watchers_dispatcher as kwd
+
+    monkeypatch.setattr(kwd, "_kbd", lambda: object())
+    kb, conn = _rows_kb(1000000)
+
+    assert _strike_dead_pid_workers(kb, BOARD, now_fn=lambda: 1000000) == ["t_dead"]
+    assert kw._load_reclaim_backoff()["t_dead"]["count"] == 1
+
+
 def test_hard_block_after_the_strike_threshold(ledger):
     kb, conn = _rows_kb(1000000)
     kw._save_reclaim_backoff(
