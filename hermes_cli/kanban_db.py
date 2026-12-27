@@ -2010,6 +2010,31 @@ def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return int(row["current_run_id"]) if row and row["current_run_id"] else None
 
 
+def _restore_expected_open_run(conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int]) -> bool:
+    """Repair a detached current-run pointer only for its still-open owner run.
+
+    Fleet hold/reclaim code historically cleared ``tasks.current_run_id`` without
+    closing the worker's ``task_runs`` row.  The worker still has its run id, but
+    the terminal transition's CAS then fails.  Inside the caller's write
+    transaction, restore only a NULL pointer on the same running task when that
+    exact run is still open; stale, terminal, foreign, or replaced runs remain
+    refused by the normal CAS.
+    """
+    if expected_run_id is None:
+        return False
+    run = conn.execute(
+        "SELECT task_id FROM task_runs WHERE id = ? AND status = 'running' AND ended_at IS NULL",
+        (int(expected_run_id),),
+    ).fetchone()
+    if run is None or run["task_id"] != task_id:
+        return False
+    return conn.execute(
+        "UPDATE tasks SET current_run_id = ? "
+        "WHERE id = ? AND status = 'running' AND current_run_id IS NULL",
+        (int(expected_run_id), task_id),
+    ).rowcount == 1
+
+
 # Distinguishes "caller named the acting profile" (which may legitimately be
 # None for an unassigned card) from "read the card's current assignee".
 _UNSET: Any = object()
@@ -2777,6 +2802,7 @@ def complete_task(
         # _claim_is_live for what "live" means.
         if expected_run_id is None and not force and trow and _claim_is_live(trow):
             raise LiveClaimError(task_id)
+        _restore_expected_open_run(conn, task_id, expected_run_id)
         sql = """
                 UPDATE tasks
                    SET status       = 'done',
@@ -3273,6 +3299,7 @@ def block_task(
         if rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
+        _restore_expected_open_run(conn, task_id, expected_run_id)
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
@@ -3427,6 +3454,7 @@ def request_review(
                 implementer = arow["profile"] if arow else None
             if implementer is None and trow["assignee"] != reviewer:
                 implementer = trow["assignee"]
+            _restore_expected_open_run(conn, task_id, expected_run_id)
             assignee_sql = ", assignee = ?" if reviewer is not None else ""
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
             params: tuple[Any, ...] = (
