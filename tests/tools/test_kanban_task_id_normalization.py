@@ -64,3 +64,125 @@ def test_qualified_env_without_board_pin_fails_closed(worker, monkeypatch):
     assert result.get("ok") is not True
     with kbc.connect() as conn:
         assert kb.get_task(conn, worker).status == "running"
+
+
+@pytest.mark.parametrize("value, expected", [
+    (None, None),
+    ("", None),
+    ("  \t", None),
+    ("default:", "default:"),
+    ("default: t_123", "default: t_123"),
+    ("default:t_123:extra", "default:t_123:extra"),
+    ("default:not-a-task", "default:not-a-task"),
+    ("Bad Board:t_123", "Bad Board:t_123"),
+    (":t_123", ":t_123"),
+])
+def test_normalization_leaves_empty_and_malformed_values_safe(
+    worker, value, expected,
+):
+    from tools import kanban_tools as kt
+
+    assert kt._normalize_task_id(value) == expected
+
+
+@pytest.mark.parametrize("operation", ["block", "review"])
+def test_qualified_worker_id_supports_block_and_review(worker, monkeypatch, operation):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", f"default:{worker}")
+    if operation == "block":
+        # Omit task_id to exercise the dispatcher-owned implicit worker scope.
+        result = json.loads(kt._handle_block({
+            "reason": "waiting for external input",
+            "kind": "needs_input",
+        }))
+        expected_status = "blocked"
+    else:
+        result = json.loads(kt._handle_request_review({
+            "task_id": f"default:{worker}",
+            "summary": "implementation and verification are ready",
+        }))
+        expected_status = "review"
+
+    assert result["ok"] is True
+    assert result["task_id"] == worker
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker).status == expected_status
+
+
+def test_qualified_worker_auto_heartbeat_uses_normalized_scope(worker, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", f"default:{worker}")
+    monkeypatch.setattr(kt, "_auto_heartbeat_last_attempt", 0.0)
+
+    assert kt.heartbeat_current_worker_from_env() is True
+    # A second activity tick in the same minute must not write again.
+    assert kt.heartbeat_current_worker_from_env() is False
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, worker)
+        assert task.status == "running"
+        assert task.current_run_id is not None
+
+
+def test_qualified_worker_receives_new_operator_comments(worker, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    class Agent:
+        def __init__(self):
+            self.notes = []
+
+        def steer(self, note):
+            self.notes.append(note)
+            return True
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", f"default:{worker}")
+    monkeypatch.setattr(kt, "_comment_poll_last_attempt", 0.0)
+    monkeypatch.setattr(kt, "_comment_watermark", {})
+    agent = Agent()
+    with kbc.connect() as conn:
+        kb.add_comment(conn, worker, author="operator", body="first note")
+
+    # The first poll establishes the watermark without replaying old history.
+    assert kt.inject_new_comments_from_env(agent) is False
+    with kbc.connect() as conn:
+        kb.add_comment(conn, worker, author="operator", body="new instruction")
+    monkeypatch.setattr(kt, "_comment_poll_last_attempt", 0.0)
+
+    assert kt.inject_new_comments_from_env(agent) is True
+    assert len(agent.notes) == 1
+    assert "new instruction" in agent.notes[0]
+    assert "first note" not in agent.notes[0]
+
+
+def test_delegate_activity_does_not_heartbeat_qualified_worker(worker, monkeypatch):
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", f"default:{worker}")
+    monkeypatch.setattr(kt, "_auto_heartbeat_last_attempt", 0.0)
+    monkeypatch.setattr(kt, "_is_delegated_child_context", lambda: True)
+
+    assert kt.heartbeat_current_worker_from_env() is False
+    assert kt._auto_heartbeat_last_attempt == 0.0
+
+
+def test_qualified_worker_auto_heartbeat_reports_second_write_failure(
+    worker, monkeypatch,
+):
+    from hermes_cli import kanban_db_dispatch as kbd
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", f"default:{worker}")
+    monkeypatch.setattr(kt, "_auto_heartbeat_last_attempt", 0.0)
+
+    def fail_worker_heartbeat(*args, **kwargs):
+        raise RuntimeError("simulated heartbeat storage failure")
+
+    monkeypatch.setattr(kbd, "heartbeat_worker", fail_worker_heartbeat)
+    assert kt.heartbeat_current_worker_from_env() is False

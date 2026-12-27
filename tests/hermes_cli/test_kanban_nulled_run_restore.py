@@ -64,3 +64,53 @@ def test_terminal_or_wrong_run_cannot_restore_detached_pointer(conn):
     assert kb.complete_task(conn, task_id, result="done", expected_run_id=run_id) is False
     assert kb.get_task(conn, task_id).status == "running"
     assert kb.get_task(conn, task_id).current_run_id is None
+
+
+def test_restore_helper_requires_an_expected_run(conn):
+    task_id, _run_id = _claimed_then_detached(conn)
+
+    assert kb._restore_expected_open_run(conn, task_id, None) is False
+    assert kb.get_task(conn, task_id).current_run_id is None
+
+
+def test_restore_helper_rejects_a_run_owned_by_another_task(conn):
+    task_id, _run_id = _claimed_then_detached(conn)
+    other_id = kb.create_task(conn, title="other worker", assignee="worker")
+    other = kb.claim_task(conn, other_id)
+    assert other and other.current_run_id is not None
+
+    assert kb._restore_expected_open_run(conn, task_id, other.current_run_id) is False
+    assert kb.get_task(conn, task_id).current_run_id is None
+
+
+def test_restore_helper_rejects_a_missing_run(conn):
+    task_id, run_id = _claimed_then_detached(conn)
+
+    assert kb._restore_expected_open_run(conn, task_id, run_id + 1000) is False
+    assert kb.get_task(conn, task_id).current_run_id is None
+
+
+def test_restore_helper_never_overwrites_a_replacement_pointer(conn):
+    task_id, run_id = _claimed_then_detached(conn)
+    other_id = kb.create_task(conn, title="replacement run", assignee="worker")
+    other = kb.claim_task(conn, other_id)
+    assert other and other.current_run_id is not None
+    conn.execute(
+        "UPDATE tasks SET current_run_id = ? WHERE id = ?",
+        (other.current_run_id, task_id),
+    )
+    conn.commit()
+
+    assert kb._restore_expected_open_run(conn, task_id, run_id) is False
+    assert kb.get_task(conn, task_id).current_run_id == other.current_run_id
+
+
+def test_restore_helper_requires_the_task_to_remain_running(conn):
+    task_id, run_id = _claimed_then_detached(conn)
+    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (task_id,))
+    conn.commit()
+
+    assert kb._restore_expected_open_run(conn, task_id, run_id) is False
+    task = kb.get_task(conn, task_id)
+    assert task.status == "ready"
+    assert task.current_run_id is None
