@@ -100,7 +100,7 @@ def _yaml(path: Path) -> dict:
     if yaml is None:
         return {}
     try:
-        d = yaml.safe_load(path.read_text())
+        d = yaml.safe_load(path.read_text(encoding="utf-8"))
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}

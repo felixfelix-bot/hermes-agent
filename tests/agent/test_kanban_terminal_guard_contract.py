@@ -26,11 +26,12 @@ def clean_env(monkeypatch):
 
 def _make_task(tmp_path, monkeypatch, status):
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
 
     db = tmp_path / "kanban.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
     kb.init_db(db)
-    conn = kb.connect(db)
+    conn = kbc.connect(db)
     try:
         task_id = kb.create_task(conn, title="probe", assignee="worker-test")
         conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, task_id))
@@ -154,7 +155,6 @@ def test_fleet_connection_opens_appends_commits_and_closes(clean_env, tmp_path, 
     """The live fleet path: `kanban_db.connect`, bounded wait, explicit close."""
     import sqlite3
 
-    from hermes_cli import kanban_db as kb
     from agent.kanban_terminal_guard import reconcile_worker_exit
 
     db, task_id = _make_task(tmp_path, clean_env, "running")
@@ -177,8 +177,8 @@ def test_fleet_connection_opens_appends_commits_and_closes(clean_env, tmp_path, 
             self._real.close()
 
     # The v0.21.5 series exposes the upstream `kanban_db_connect.connect_closing`
-    # path; patch both that and the portable `kanban_db.connect` fallback so the
-    # contract holds on either runtime layout.
+    # path; patch both that and the portable `kanban_db_connect.connect`
+    # fallback so the contract holds on either runtime layout.
     from hermes_cli import kanban_db_connect as kbc
 
     @contextlib.contextmanager
@@ -189,7 +189,7 @@ def test_fleet_connection_opens_appends_commits_and_closes(clean_env, tmp_path, 
         finally:
             proxy.close()
 
-    monkeypatch.setattr(kb, "connect", lambda: _Proxy(sqlite3.connect(db)), raising=False)
+    monkeypatch.setattr(kbc, "connect", lambda *a, **k: _Proxy(sqlite3.connect(db)), raising=False)
     if hasattr(kbc, "connect_closing"):
         monkeypatch.setattr(kbc, "connect_closing", _connect_closing, raising=False)
     assert reconcile_worker_exit(completed=False, result={"messages": []}) == "recorded"

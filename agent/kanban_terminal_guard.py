@@ -142,18 +142,14 @@ def _board_connection():
     Upstream exposes ``hermes_cli.kanban_db_connect.connect_closing``; older
     builds (and the fleet fork) expose ``kanban_db.connect``.
     """
-    try:
-        from hermes_cli import kanban_db_connect as kbc
-    except ImportError:
-        kbc = None
-    if kbc is not None and hasattr(kbc, "connect_closing"):
+    from hermes_cli import kanban_db_connect as kbc
+
+    if hasattr(kbc, "connect_closing"):
         with kbc.connect_closing() as conn:
             _bound_lock_wait(conn)
             yield conn
         return
-    from hermes_cli import kanban_db as kb
-
-    conn = kb.connect()
+    conn = kbc.connect()
     try:
         _bound_lock_wait(conn)
         yield conn
