@@ -186,3 +186,41 @@ def test_qualified_worker_auto_heartbeat_reports_second_write_failure(
 
     monkeypatch.setattr(kbd, "heartbeat_worker", fail_worker_heartbeat)
     assert kt.heartbeat_current_worker_from_env() is False
+
+def test_foreign_qualified_env_without_arg_fails_closed(worker, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", f"other:{worker}")
+    result = json.loads(kt._handle_complete({"summary": "must fail"}))
+
+    assert result.get("ok") is not True
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker).status == "running"
+
+
+def test_qualified_worker_create_preserves_bare_owner_provenance(worker, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        owner = kb.create_task(
+            conn, title="owner", assignee="worker", session_id="durable-session",
+        )
+        claimed = kb.claim_task(conn, owner, claimer="worker:1")
+        assert claimed and claimed.current_run_id
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", f"default:{owner}")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(claimed.current_run_id))
+    result = json.loads(kt._handle_create({"title": "qualified child", "assignee": "worker"}))
+
+    assert result["ok"] is True
+    with kbc.connect() as conn:
+        child = kb.get_task(conn, result["task_id"])
+        created = [
+            e for e in kb.list_events(conn, child.id) if e.kind == "created"
+        ][-1]
+        assert created.payload["creator_task_id"] == owner
+        assert child.session_id == "durable-session"
