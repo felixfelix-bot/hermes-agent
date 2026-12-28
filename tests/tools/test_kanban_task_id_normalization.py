@@ -224,3 +224,20 @@ def test_qualified_worker_create_preserves_bare_owner_provenance(worker, monkeyp
         ][-1]
         assert created.payload["creator_task_id"] == owner
         assert child.session_id == "durable-session"
+
+def test_foreign_qualified_env_create_records_no_unresolvable_creator(worker, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", f"other:{worker}")
+    result = json.loads(kt._handle_create({"title": "foreign child", "assignee": "worker"}))
+
+    assert result["ok"] is True
+    with kbc.connect() as conn:
+        child = kb.get_task(conn, result["task_id"])
+        created = [
+            e for e in kb.list_events(conn, child.id) if e.kind == "created"
+        ][-1]
+        assert created.payload["creator_task_id"] is None
+        assert child.session_id is None

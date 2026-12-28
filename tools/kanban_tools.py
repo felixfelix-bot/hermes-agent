@@ -1098,7 +1098,7 @@ def _handle_create(args: dict, **kw) -> str:
             # session's current board.
             board=args.get("board"),
             project_source_task_id=project_source_task_id, triage=triage,
-            creator_task_id=self_tid,
+            creator_task_id=self_task.id if self_task is not None else None,
             idempotency_key=args.get("idempotency_key"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,

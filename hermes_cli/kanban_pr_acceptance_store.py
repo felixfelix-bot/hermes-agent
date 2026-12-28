@@ -17,8 +17,17 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
     run_id, status, contract = snapshot
     if not contract or contract == "local-only":
         return None
-    if status not in {"running", "ready", "blocked", "review"} or (expected_run_id is not None and run_id != expected_run_id):
+    if status not in {"running", "ready", "blocked", "review"}:
         return False
+    if expected_run_id is not None and run_id != expected_run_id:
+        # A held worker may have its pointer externally detached while its
+        # expected run remains open. Mirror the lifecycle repair condition so
+        # completion-contract cards are not silently excluded from recovery.
+        if run_id is not None:
+            return False
+        from hermes_cli.kanban_db import _expected_open_run_matches
+        if not _expected_open_run_matches(conn, task_id, expected_run_id):
+            return False
     published_pr = metadata.get("published_pr") if isinstance(metadata, dict) else None
     match = _PR.fullmatch(published_pr) if isinstance(published_pr, str) else None
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.

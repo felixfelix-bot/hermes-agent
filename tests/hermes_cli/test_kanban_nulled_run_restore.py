@@ -234,3 +234,56 @@ def test_request_review_detached_resolves_implementer_from_expected_run(conn):
         e for e in kb.list_events(conn, task_id) if e.kind == "review_requested"
     ][-1]
     assert event.payload["implementer"] == "worker"
+
+def test_completion_contract_card_repairs_detached_pointer(conn, monkeypatch):
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    monkeypatch.setattr(
+        store, "collect_acceptance",
+        lambda contract, published_pr: {"ok": True, "classification": "success", "checks": []},
+    )
+    task_id = kb.create_task(
+        conn, title="contracted worker", assignee="worker",
+        completion_contract="example/hermes-agent",
+    )
+    claimed = kb.claim_task(conn, task_id, claimer="worker:1")
+    assert claimed and claimed.current_run_id is not None
+    run_id = claimed.current_run_id
+    conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
+    conn.commit()
+
+    assert kb.complete_task(conn, task_id, result="done", expected_run_id=run_id) is True
+    task = kb.get_task(conn, task_id)
+    assert task.status == "done"
+    run = conn.execute(
+        "SELECT ended_at, outcome FROM task_runs WHERE id = ?", (run_id,),
+    ).fetchone()
+    assert run["ended_at"] is not None
+    assert run["outcome"] == "completed"
+
+
+def test_completion_contract_card_rejects_terminal_expected_run(conn, monkeypatch):
+    from hermes_cli import kanban_pr_acceptance_store as store
+
+    monkeypatch.setattr(
+        store, "collect_acceptance",
+        lambda contract, published_pr: {"ok": True, "classification": "success", "checks": []},
+    )
+    task_id = kb.create_task(
+        conn, title="contracted terminal", assignee="worker",
+        completion_contract="example/hermes-agent",
+    )
+    claimed = kb.claim_task(conn, task_id, claimer="worker:1")
+    assert claimed and claimed.current_run_id is not None
+    run_id = claimed.current_run_id
+    conn.execute("UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,))
+    conn.execute(
+        "UPDATE task_runs SET status = 'done', outcome = 'completed', ended_at = 1 WHERE id = ?",
+        (run_id,),
+    )
+    conn.commit()
+
+    assert kb.complete_task(conn, task_id, result="done", expected_run_id=run_id) is False
+    task = kb.get_task(conn, task_id)
+    assert task.status == "running"
+    assert task.current_run_id is None
