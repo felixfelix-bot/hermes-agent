@@ -24,6 +24,8 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
 
 
 @pytest.fixture
@@ -41,7 +43,7 @@ def kanban_home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def conn(kanban_home):
-    with kb.connect() as c:
+    with kbc.connect() as c:
         yield c
 
 
@@ -62,12 +64,12 @@ def conn(kanban_home):
 def test_guard_allows_when_identity_is_missing(monkeypatch, board, task_id):
     """A guard with nothing to claim on must return True, not raise."""
     monkeypatch.setenv("KANBAN_SPAWN_CLAIM_CMD", "true {board} {task_id}")
-    assert kb._cross_node_claim_allows(board, task_id) is True
+    assert kbd._cross_node_claim_allows(board, task_id) is True
 
 
 def test_guard_allows_when_env_unset(monkeypatch):
     monkeypatch.delenv("KANBAN_SPAWN_CLAIM_CMD", raising=False)
-    assert kb._cross_node_claim_allows("boardA", "t_1") is True
+    assert kbd._cross_node_claim_allows("boardA", "t_1") is True
 
 
 # ---------------------------------------------------------------------------
@@ -79,14 +81,14 @@ def test_guard_substitutes_ids_and_runs_the_command(monkeypatch, tmp_path):
     monkeypatch.setenv(
         "KANBAN_SPAWN_CLAIM_CMD", "echo {board} {task_id} >> " + str(out)
     )
-    assert kb._cross_node_claim_allows("boardA", "t_1") is True
+    assert kbd._cross_node_claim_allows("boardA", "t_1") is True
     assert out.read_text().split() == ["boardA", "t_1"]
 
 
 def test_guard_declines_when_claim_command_exits_nonzero(monkeypatch):
     """Non-zero exit still means 'a peer holds it' — fail-closed on that path."""
     monkeypatch.setenv("KANBAN_SPAWN_CLAIM_CMD", "exit 3")
-    assert kb._cross_node_claim_allows("boardA", "t_1") is False
+    assert kbd._cross_node_claim_allows("boardA", "t_1") is False
 
 
 def test_guard_never_wedges_on_broken_template(monkeypatch):
@@ -97,7 +99,7 @@ def test_guard_never_wedges_on_broken_template(monkeypatch):
         "run",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
     )
-    assert kb._cross_node_claim_allows("boardA", "t_1") is True
+    assert kbd._cross_node_claim_allows("boardA", "t_1") is True
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +125,7 @@ def test_dispatch_tick_survives_guard_with_board_none(conn, monkeypatch):
         spawned.append(getattr(task, "id", task))
         return 424242
 
-    result = kb.dispatch_once(conn, spawn_fn=spy_spawn, dry_run=False)
+    result = kbd.dispatch_once(conn, spawn_fn=spy_spawn, dry_run=False)
 
     assert spawned, "the guard must not wedge the tick when board is None"
     assert len(result.spawned) == 1
