@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import re
 import time
 from contextlib import contextmanager
 from typing import Any, Callable, Optional
@@ -186,14 +187,52 @@ def _reject_delegated_child_mutation(tool_name: str) -> None:
             "configured Kanban orchestrator must perform board mutations.")
 
 
+def _split_task_id_qualifier(value: str) -> tuple[str, Optional[str]]:
+    """Split the single board-qualified form ``board:t_<id>`` exactly.
+
+    Multi-segment fleet session values and malformed values remain opaque.  A
+    qualifier is accepted only when it matches the dispatcher-pinned board.
+    """
+    if ":" not in value:
+        return value, None
+    board, sep, task_id = value.partition(":")
+    if (not sep or not task_id or task_id != task_id.strip() or ":" in task_id
+            or not task_id.startswith("t_")
+            or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", board)):
+        return value, None
+    return task_id, board
+
+
+def _normalize_task_id(value: Optional[str]) -> Optional[str]:
+    """Return a bare own-board PK; leave foreign/unpinned qualified values opaque."""
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not value:
+        return None
+    task_id, board = _split_task_id_qualifier(value)
+    if board is None:
+        return value
+    pinned_board = (os.environ.get("HERMES_KANBAN_BOARD") or "").strip()
+    return task_id if pinned_board and board == pinned_board else value
+
+
+def _worker_task_scope() -> Optional[str]:
+    """Worker's normalized task scope, failing closed for a foreign qualifier."""
+    return _normalize_task_id(os.environ.get("HERMES_KANBAN_TASK"))
+
+
 def _default_task_id(arg: Optional[str]) -> Optional[str]:
-    """``task_id`` arg or the dispatcher's env var. A delegate child or an
-    in-process cron job must never inherit the worker's task id implicitly."""
+    """``task_id`` arg or the dispatcher's env var, normalized to the DB PK.
+
+    A delegate child or in-process cron must never inherit the worker scope.
+    A board-qualified identifier is allowed only for the pinned own board.
+    """
     if arg:
-        return arg
+        return _normalize_task_id(arg)
     if _is_delegated_child_context() or not _is_dispatcher_owned_worker():
         return None
-    return os.environ.get("HERMES_KANBAN_TASK") or None
+    return _worker_task_scope()
 
 
 def _require_task_id(args: dict) -> str:
@@ -204,7 +243,7 @@ def _require_task_id(args: dict) -> str:
 
 def _own_task_env(task_id: str, var: str) -> Optional[str]:
     """``$var`` only when this worker is scoped to ``task_id``; else None."""
-    return os.environ.get(var) if os.environ.get("HERMES_KANBAN_TASK") == task_id else None
+    return os.environ.get(var) if _worker_task_scope() == task_id else None
 
 
 def _worker_run_id(task_id: str) -> Optional[int]:
@@ -231,7 +270,7 @@ def _enforce_worker_task_ownership(tid: str) -> None:
     a buggy or prompt-injected worker that passed an explicit ``task_id`` for some other task could corrupt
     sibling or cross-tenant runs (see #19534).
     """
-    env_tid = os.environ.get("HERMES_KANBAN_TASK")
+    env_tid = _worker_task_scope()
     if env_tid and tid != env_tid:
         raise _Reject(
             f"worker is scoped to task {env_tid}; refusing to mutate {tid}. Use kanban_comment "
@@ -521,7 +560,7 @@ def heartbeat_current_worker_from_env() -> bool:
     succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
     heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
     global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
-    tid = os.environ.get("HERMES_KANBAN_TASK")
+    tid = _worker_task_scope()
     now = time.monotonic()
     if not tid or (now - _auto_heartbeat_last_attempt) < _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS:
         return False
@@ -577,7 +616,7 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     global _comment_poll_last_attempt
     # Operator notes address the dispatcher-owned worker; a delegate_task child sharing
     # this process must neither receive them nor advance the shared watermark (#112817).
-    tid = os.environ.get("HERMES_KANBAN_TASK") if _is_dispatcher_owned_worker() else None
+    tid = _worker_task_scope() if _is_dispatcher_owned_worker() else None
     now = time.monotonic()
     if (not tid or agent is None or not hasattr(agent, "steer")
             or (now - _comment_poll_last_attempt) < _COMMENT_POLL_MIN_INTERVAL_SECONDS):
@@ -1036,7 +1075,7 @@ def _handle_create(args: dict, **kw) -> str:
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
         from tools.async_delegation import _current_origin_session_id
-        self_tid = (os.environ.get("HERMES_KANBAN_TASK")
+        self_tid = (_worker_task_scope()
                     if _is_dispatcher_owned_worker() else None)
         self_task = kb.get_task(conn, self_tid) if self_tid else None
         # The worker/API runtime may be transient; the owning task's origin is durable.
@@ -1059,7 +1098,7 @@ def _handle_create(args: dict, **kw) -> str:
             # session's current board.
             board=args.get("board"),
             project_source_task_id=project_source_task_id, triage=triage,
-            creator_task_id=self_tid,
+            creator_task_id=self_task.id if self_task is not None else None,
             idempotency_key=args.get("idempotency_key"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
             model_override=model_override, provider_override=provider_override,

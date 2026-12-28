@@ -2010,6 +2010,42 @@ def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return int(row["current_run_id"]) if row and row["current_run_id"] else None
 
 
+def _expected_open_run_matches(
+    conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int],
+) -> bool:
+    """True only when *expected_run_id* is the same task's still-open run."""
+    if expected_run_id is None:
+        return False
+    run = conn.execute(
+        "SELECT task_id FROM task_runs WHERE id = ? AND status = 'running' AND ended_at IS NULL",
+        (int(expected_run_id),),
+    ).fetchone()
+    return run is not None and run["task_id"] == task_id
+
+
+def _restore_expected_open_run(conn: sqlite3.Connection, task_id: str, expected_run_id: Optional[int]) -> bool:
+    """Repair a detached current-run pointer only for its still-open owner run.
+
+    Fleet hold/reclaim code historically cleared ``tasks.current_run_id`` without
+    closing the worker's ``task_runs`` row.  The worker still has its run id, but
+    the terminal transition's CAS then fails.  Inside the caller's write
+    transaction, restore only a NULL pointer on the same running task when that
+    exact run is still open; stale, terminal, foreign, or replaced runs remain
+    refused by the normal CAS.
+
+    Callers must invoke this only after all fallible validation, because
+    ``write_txn`` commits on a normal return even if the caller then returns a
+    refusal.  A successful repair must flow directly into its CAS update.
+    """
+    if not _expected_open_run_matches(conn, task_id, expected_run_id):
+        return False
+    return conn.execute(
+        "UPDATE tasks SET current_run_id = ? "
+        "WHERE id = ? AND status = 'running' AND current_run_id IS NULL",
+        (int(expected_run_id), task_id),
+    ).rowcount == 1
+
+
 # Distinguishes "caller named the acting profile" (which may legitimately be
 # None for an unassigned card) from "read the card's current assignee".
 _UNSET: Any = object()
@@ -2777,6 +2813,7 @@ def complete_task(
         # _claim_is_live for what "live" means.
         if expected_run_id is None and not force and trow and _claim_is_live(trow):
             raise LiveClaimError(task_id)
+        _restore_expected_open_run(conn, task_id, expected_run_id)
         sql = """
                 UPDATE tasks
                    SET status       = 'done',
@@ -3273,6 +3310,7 @@ def block_task(
         if rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
+        _restore_expected_open_run(conn, task_id, expected_run_id)
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
@@ -3419,14 +3457,21 @@ def request_review(
             # routes on this field, and it already refuses a handoff that
             # carries no implementer provenance.
             implementer = None
-            if trow["current_run_id"] is not None:
+            run_for_implementer = trow["current_run_id"]
+            if (
+                run_for_implementer is None
+                and _expected_open_run_matches(conn, task_id, expected_run_id)
+            ):
+                run_for_implementer = expected_run_id
+            if run_for_implementer is not None:
                 arow = conn.execute(
                     "SELECT profile FROM task_runs WHERE id = ?",
-                    (trow["current_run_id"],),
+                    (run_for_implementer,),
                 ).fetchone()
                 implementer = arow["profile"] if arow else None
             if implementer is None and trow["assignee"] != reviewer:
                 implementer = trow["assignee"]
+            _restore_expected_open_run(conn, task_id, expected_run_id)
             assignee_sql = ", assignee = ?" if reviewer is not None else ""
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
             params: tuple[Any, ...] = (
@@ -3512,12 +3557,21 @@ def request_changes(
         if task_row is None:
             return False, "task not found"
         current_run_id = task_row["current_run_id"]
-        if task_row["status"] != "running" or current_run_id is None:
+        detached_expected = (
+            current_run_id is None
+            and _expected_open_run_matches(conn, task_id, expected_run_id)
+        )
+        if task_row["status"] != "running" or (
+            current_run_id is None and not detached_expected
+        ):
             return False, "task is not in an active review run"
-        if expected_run_id is not None and int(current_run_id) != int(expected_run_id):
+        effective_run_id = (
+            int(expected_run_id) if detached_expected else int(current_run_id)
+        )
+        if expected_run_id is not None and effective_run_id != int(expected_run_id):
             return False, "run_id mismatch"
 
-        claimed_event = _latest_event(conn, task_id, "claimed", current_run_id)
+        claimed_event = _latest_event(conn, task_id, "claimed", effective_run_id)
         claimed_payload = _json_dict(_row_get(claimed_event, "payload"))
         if claimed_payload.get("source_status") != "review":
             return False, "active run was not claimed from review"
@@ -3531,6 +3585,10 @@ def request_changes(
         reviewer = _canonical_assignee(_nonblank_str(task_row["assignee"]))
 
         new_status = _landing_status_after_parents(conn, task_id)
+        if detached_expected and not _restore_expected_open_run(
+            conn, task_id, expected_run_id,
+        ):
+            return False, "task is not in an active review run"
         # consecutive_failures deliberately PRESERVED: a review transition is
         # not evidence the pathology cleared; only complete_task resets it.
         cur = conn.execute(
@@ -3543,9 +3601,15 @@ def request_changes(
                    worker_pid = NULL, worker_started_at = NULL
              WHERE id = ? AND status = 'running' AND current_run_id = ?
             """,
-            (new_status, implementer, task_id, int(current_run_id)),
+            (new_status, implementer, task_id, effective_run_id),
         )
         if cur.rowcount != 1:
+            if detached_expected:
+                conn.execute(
+                    "UPDATE tasks SET current_run_id = NULL "
+                    "WHERE id = ? AND current_run_id = ?",
+                    (task_id, effective_run_id),
+                )
             return False, "task changed during review handoff"
         run_id = _end_run(
             conn, task_id, outcome="changes_requested", status=new_status, summary=reason,
